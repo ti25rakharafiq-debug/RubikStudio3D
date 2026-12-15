@@ -182,8 +182,58 @@ internal object CoreBridge {
     private fun vec(v: F3): Vec3 = Vec3(v.x, v.y, v.z)
     private fun quat(q: Q4): Quat = Quat(q.x, q.y, q.z, q.w)
 
-    fun move(label: String): MoveCommand = MoveCommand(label)
+    fun move(label: String): MoveCommand {
+        val isPrime = label.endsWith("'")
+        val isDouble = label.endsWith("2")
+        val core = label.removeSuffix("'").removeSuffix("2")
+        val isWide = core.endsWith("w") || (core.isNotEmpty() && core[0].isLowerCase())
+        val base = core.removeSuffix("w").uppercase()
+        val axis = when {
+            base.startsWith("R") || base.startsWith("L") || base == "M" -> Vec3(1f, 0f, 0f)
+            base.startsWith("U") || base.startsWith("D") || base == "E" -> Vec3(0f, 1f, 0f)
+            else -> Vec3(0f, 0f, 1f)
+        }
+        val quarter = (Math.PI * 0.5).toFloat()
+        val angleRad = when {
+            isDouble -> Math.PI.toFloat()
+            isPrime -> -quarter
+            else -> quarter
+        }
+        return MoveCommand(
+            label = label,
+            axis = axis,
+            layerPredicateId = 0,
+            sliceIndex = 0,
+            angleRad = angleRad,
+            isWide = isWide
+        )
+    }
+
     fun labelOf(move: MoveCommand): String = move.label
+
+    private fun argbToFaceColor(argb: Int): FaceColor {
+        if (argb == 0) return FaceColor.CORE_DARK
+        FaceColor.values().firstOrNull { it.argb == argb }?.let { return it }
+
+        val r = ((argb ushr 16) and 0xFF) / 255f
+        val g = ((argb ushr 8) and 0xFF) / 255f
+        val b = (argb and 0xFF) / 255f
+        if (r < 0.16f && g < 0.16f && b < 0.16f) return FaceColor.CORE_DARK
+
+        var best = FaceColor.WHITE
+        var bestDist = Float.MAX_VALUE
+        for (gem in FaceColor.GEMS) {
+            val dr = r - gem.r
+            val dg = g - gem.g
+            val db = b - gem.b
+            val d = dr * dr + dg * dg + db * db
+            if (d < bestDist) {
+                bestDist = d
+                best = gem
+            }
+        }
+        return best
+    }
 
     fun render(
         id: Int, meshKey: String, pos: F3, rot: Q4, scale: F3, colors: IntArray, active: Boolean
@@ -193,7 +243,7 @@ internal object CoreBridge {
         position = vec(pos),
         orientation = quat(rot),
         scale = vec(scale),
-        faceColors = colors,
+        faceColors = colors.map { argbToFaceColor(it) },
         isActiveSlice = active
     )
 
@@ -207,19 +257,23 @@ internal object CoreBridge {
     fun snapshot(
         type: PuzzleType, solved: Boolean, moves: Int, elapsedMs: Long, inspecting: Boolean,
         inspectionLeft: Float, timerRunning: Boolean, queueSize: Int, canUndo: Boolean,
-        canRedo: Boolean, animating: Boolean
+        canRedo: Boolean, animating: Boolean,
+        finish: FinishMaterial = defaultFinish(),
+        cubies: List<CubieRenderData> = emptyList(),
+        lastMoveLabel: String = ""
     ): PuzzleStateSnapshot = PuzzleStateSnapshot(
         puzzleType = type,
-        isSolved = solved,
+        finish = finish,
+        cubies = cubies,
+        activeTurn = null,
         moveCount = moves,
-        elapsedMs = elapsedMs,
+        isSolved = solved,
+        elapsedMillis = elapsedMs,
         isInspecting = inspecting,
-        inspectionRemainingSec = inspectionLeft,
-        isTimerRunning = timerRunning,
-        queueSize = queueSize,
+        inspectionRemainingSec = inspectionLeft.toInt(),
         canUndo = canUndo,
         canRedo = canRedo,
-        isAnimating = animating
+        lastMoveLabel = lastMoveLabel
     )
 }
 

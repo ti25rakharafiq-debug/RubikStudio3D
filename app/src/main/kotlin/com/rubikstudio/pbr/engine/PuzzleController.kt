@@ -374,7 +374,10 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
         moveQueue.size + (if (activeMove != null) 1 else 0),
         undoStack.isNotEmpty(),
         redoStack.isNotEmpty(),
-        activeMove != null
+        activeMove != null,
+        currentFinish,
+        buildRenderList(),
+        undoStack.lastOrNull()?.let { CoreBridge.labelOf(it) } ?: ""
     )
 
     // ------------------------------ Simpan / muat ------------------------------

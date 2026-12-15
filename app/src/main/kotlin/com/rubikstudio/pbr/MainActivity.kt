@@ -18,6 +18,7 @@ import com.rubikstudio.pbr.ui.HudOverlayView
 
 class MainActivity : Activity() {
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var glSurfaceView: GLSurfaceView
     private lateinit var puzzleController: PuzzleController
     private lateinit var renderer: RubiksGLRenderer
@@ -58,6 +59,8 @@ class MainActivity : Activity() {
             preserveEGLContextOnPause = true
         }
 
+        tutorialDialog = TutorialDialogView(this, statsRepo)
+
         hudOverlay = HudOverlayView(this, puzzleController).apply {
             isAudioEnabled = initialAudio
             onResetCamera = {
@@ -71,24 +74,24 @@ class MainActivity : Activity() {
                 statsRepo.setAudioEnabled(nextState)
             }
             onOpenTutorial = {
-                tutorialDialog.show()
+                if (tutorialDialog.parent == null) {
+                    tutorialDialog.show(rootContainer)
+                }
             }
         }
-
-        tutorialDialog = TutorialDialogView(this, statsRepo)
 
         puzzleController.onSliceSnapped = { move ->
             audioEngine.playTurnClick(move.label.endsWith("2"))
             hapticController.vibrateSnap()
         }
 
-        puzzleController.onPuzzleSolved = { type, elapsedMillis, moves ->
+        puzzleController.onPuzzleSolved = { type, elapsedMillis, _ ->
             audioEngine.playSolvedFanfare()
             hapticController.vibrateSolved()
             statsRepo.recordSolve(type, elapsedMillis)
         }
 
-        val rootContainer = FrameLayout(this).apply {
+        rootContainer = FrameLayout(this).apply {
             addView(
                 glSurfaceView,
                 FrameLayout.LayoutParams(
@@ -103,19 +106,20 @@ class MainActivity : Activity() {
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
             )
-            addView(
-                tutorialDialog,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
         }
 
         setContentView(rootContainer)
         if (!statsRepo.isFirstLaunchTutorialDone()) {
-            tutorialDialog.show()
+            tutorialDialog.show(rootContainer)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (::tutorialDialog.isInitialized && tutorialDialog.parent != null && tutorialDialog.handleBackPress()) {
+            return
+        }
+        super.onBackPressed()
     }
 
     override fun onResume() {

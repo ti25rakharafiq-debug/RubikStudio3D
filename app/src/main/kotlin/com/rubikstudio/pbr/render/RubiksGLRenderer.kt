@@ -30,13 +30,64 @@ import kotlin.math.sqrt
  * Jika field di repo berbeda, cukup ubah fungsi-fungsi di sini.
  */
 private object ContractAdapter {
-    fun cubies(controller: PuzzleController): List<CubieRenderData> = controller.getSnapshot()
+    @Volatile
+    private var cachedFinishName: String = "CRYSTAL_GLASS"
+
+    fun cubies(controller: PuzzleController): List<CubieRenderData> {
+        val snap = controller.getSnapshot()
+        cachedFinishName = snap.finish.name
+        return snap.cubies
+    }
+
     fun id(c: CubieRenderData): Int = c.id
     fun meshKey(c: CubieRenderData): String = c.meshKey
-    fun model(c: CubieRenderData): FloatArray = c.modelMatrix
-    fun finishName(c: CubieRenderData): String = c.finish.name
-    /** ARGB sticker untuk slot, atau null bila slot tidak berwarna. */
-    fun faceArgb(c: CubieRenderData, slot: Int): Int? = c.faceColors.getOrNull(slot)?.argb
+
+    fun model(c: CubieRenderData): FloatArray {
+        val x = c.orientation.x
+        val y = c.orientation.y
+        val z = c.orientation.z
+        val w = c.orientation.w
+        val xx = x * x
+        val yy = y * y
+        val zz = z * z
+        val xy = x * y
+        val xz = x * z
+        val yz = y * z
+        val wx = w * x
+        val wy = w * y
+        val wz = w * z
+
+        val r00 = 1f - 2f * (yy + zz)
+        val r01 = 2f * (xy + wz)
+        val r02 = 2f * (xz - wy)
+
+        val r10 = 2f * (xy - wz)
+        val r11 = 1f - 2f * (xx + zz)
+        val r12 = 2f * (yz + wx)
+
+        val r20 = 2f * (xz + wy)
+        val r21 = 2f * (yz - wx)
+        val r22 = 1f - 2f * (xx + yy)
+
+        val sx = c.scale.x
+        val sy = c.scale.y
+        val sz = c.scale.z
+
+        return floatArrayOf(
+            r00 * sx, r01 * sx, r02 * sx, 0f,
+            r10 * sy, r11 * sy, r12 * sy, 0f,
+            r20 * sz, r21 * sz, r22 * sz, 0f,
+            c.position.x, c.position.y, c.position.z, 1f
+        )
+    }
+
+    fun finishName(c: CubieRenderData): String = cachedFinishName
+
+    /** ARGB sticker untuk slot, atau null bila slot adalah badan/inti gelap. */
+    fun faceArgb(c: CubieRenderData, slot: Int): Int? =
+        c.faceColors.getOrNull(slot)
+            ?.takeIf { it != com.rubikstudio.pbr.core.FaceColor.CORE_DARK }
+            ?.argb
 }
 
 private val PIF: Float = Math.PI.toFloat()

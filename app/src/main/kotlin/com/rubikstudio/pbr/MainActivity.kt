@@ -3,6 +3,8 @@ package com.rubikstudio.pbr
 import android.app.Activity
 import android.opengl.GLSurfaceView
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.widget.FrameLayout
 import androidx.core.view.WindowCompat
@@ -15,6 +17,7 @@ import com.rubikstudio.pbr.system.SaveStatsRepository
 import com.rubikstudio.pbr.system.TactileAudioEngine
 import com.rubikstudio.pbr.system.TutorialDialogView
 import com.rubikstudio.pbr.ui.HudOverlayView
+import java.lang.reflect.Method
 
 class MainActivity : Activity() {
 
@@ -27,6 +30,11 @@ class MainActivity : Activity() {
     private lateinit var hapticController: HapticFeedbackController
     private lateinit var statsRepo: SaveStatsRepository
     private lateinit var tutorialDialog: TutorialDialogView
+
+    // Zoom ke renderer dipanggil lewat refleksi (zoomIn()/zoomOut() tanpa argumen) agar kompilasi
+    // tetap aman walau Akun 3 belum/akan menambahkannya. Bila tidak ada, dipakai gestur cubit sintetis.
+    private val zoomInMethod: Method? by lazy { findRendererMethod("zoomIn") }
+    private val zoomOutMethod: Method? by lazy { findRendererMethod("zoomOut") }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,6 +73,12 @@ class MainActivity : Activity() {
             isAudioEnabled = initialAudio
             onResetCamera = {
                 renderer.resetCamera()
+            }
+            onZoomIn = {
+                zoomCamera(true)
+            }
+            onZoomOut = {
+                zoomCamera(false)
             }
             onToggleAudio = {
                 val nextState = !isAudioEnabled
@@ -114,9 +128,100 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun findRendererMethod(name: String): Method? = try {
+        renderer.javaClass.getMethod(name)
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** Satu langkah zoom halus. Aman dipanggil kapan saja (no-op sebelum renderer siap). */
+    private fun zoomCamera(zoomIn: Boolean) {
+        if (!::renderer.isInitialized || !::glSurfaceView.isInitialized) return
+        val method = if (zoomIn) zoomInMethod else zoomOutMethod
+        if (method != null) {
+            try {
+                method.invoke(renderer)
+                return
+            } catch (_: Throwable) {
+                // lanjut ke fallback gestur cubit
+            }
+        }
+        dispatchSyntheticPinch(zoomIn)
+    }
+
+    /**
+     * Fallback: menyuntikkan gestur cubit 2 jari singkat ke GLSurfaceView (lewat jalur sentuhan renderer yang sama
+     * dengan cubitan asli). zoomIn = jari merenggang, zoomOut = jari merapat.
+     */
+    private fun dispatchSyntheticPinch(zoomIn: Boolean) {
+        val w = glSurfaceView.width.toFloat()
+        val h = glSurfaceView.height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val near = w * 0.16f
+        val far = near * 1.18f
+        val startHalf = if (zoomIn) near else far
+        val endHalf = if (zoomIn) far else near
+
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            },
+            MotionEvent.PointerProperties().apply {
+                id = 1
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        )
+
+        val downTime = SystemClock.uptimeMillis()
+
+        fun send(action: Int, count: Int, half: Float, time: Long) {
+            val coords = arrayOf(
+                MotionEvent.PointerCoords().apply {
+                    x = cx - half
+                    y = cy
+                    pressure = 1f
+                    size = 1f
+                },
+                MotionEvent.PointerCoords().apply {
+                    x = cx + half
+                    y = cy
+                    pressure = 1f
+                    size = 1f
+                }
+            )
+            val ev = MotionEvent.obtain(
+                downTime, time, action, count, props, coords,
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
+            )
+            try {
+                glSurfaceView.dispatchTouchEvent(ev)
+            } finally {
+                ev.recycle()
+            }
+        }
+
+        val pointerIndexShift = MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        send(MotionEvent.ACTION_DOWN, 1, startHalf, downTime)
+        send(MotionEvent.ACTION_POINTER_DOWN or (1 shl pointerIndexShift), 2, startHalf, downTime + 8L)
+        val steps = 4
+        for (s in 1..steps) {
+            val half = startHalf + (endHalf - startHalf) * s / steps
+            send(MotionEvent.ACTION_MOVE, 2, half, downTime + 8L + s * 8L)
+        }
+        send(MotionEvent.ACTION_POINTER_UP or (1 shl pointerIndexShift), 2, endHalf, downTime + 48L)
+        send(MotionEvent.ACTION_UP, 1, endHalf, downTime + 56L)
+    }
+
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         if (::tutorialDialog.isInitialized && tutorialDialog.parent != null && tutorialDialog.handleBackPress()) {
+            return
+        }
+        if (::hudOverlay.isInitialized && hudOverlay.handleBackPress()) {
             return
         }
         super.onBackPressed()

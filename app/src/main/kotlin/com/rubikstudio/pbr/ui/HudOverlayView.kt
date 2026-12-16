@@ -18,10 +18,19 @@ import com.rubikstudio.pbr.core.PuzzleStateSnapshot
 import com.rubikstudio.pbr.engine.PuzzleController
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.min
 
 /**
- * Overlay HUD glassmorphic penuh di atas GLSurfaceView.
- * Sentuhan pada area kosong otomatis diteruskan (return false) ke kanvas 3D di bawahnya.
+ * Overlay HUD glassmorphic ringkas di atas GLSurfaceView.
+ *
+ * Tata letak:
+ *  - Baris 1 (atas): selector Rubik/Material + tombol Kamera, Audio, Bantuan.
+ *  - Baris 2: telemetri (timer, gerak, TPS) + kontrol zoom halus [-] [+] tepat di bawah tombol kamera.
+ *  - Dock bawah (1 baris): mode kontrol (360° / Keypad) + Acak, Hint, Undo, Reset.
+ *
+ * Seluruh area di luar tombol TIDAK dikonsumsi: ACTION_DOWN di area kosong mengembalikan false
+ * sehingga FrameLayout induk meneruskan sentuhan ke GLSurfaceView (orbit 360° & cubit 2 jari).
+ * Jari kedua (ACTION_POINTER_DOWN) tidak pernah dikonsumsi HUD kecuali jari pertama sedang menekan tombol HUD.
  */
 class HudOverlayView @JvmOverloads constructor(
     context: Context,
@@ -32,6 +41,8 @@ class HudOverlayView @JvmOverloads constructor(
     var onOpenTutorial: (() -> Unit)? = null
     var onToggleAudio: (() -> Unit)? = null
     var onResetCamera: (() -> Unit)? = null
+    var onZoomIn: (() -> Unit)? = null
+    var onZoomOut: (() -> Unit)? = null
 
     var isAudioEnabled: Boolean = true
         set(value) {
@@ -43,6 +54,8 @@ class HudOverlayView @JvmOverloads constructor(
         SELECTOR_PUZZLE,
         SELECTOR_FINISH,
         RESET_CAMERA,
+        ZOOM_OUT,
+        ZOOM_IN,
         TOGGLE_AUDIO,
         OPEN_TUTORIAL,
         MODE_SWIPE,
@@ -58,8 +71,14 @@ class HudOverlayView @JvmOverloads constructor(
         val rect: RectF
     )
 
+    private companion object {
+        const val ZOOM_REPEAT_DELAY_MS = 320L
+        const val ZOOM_REPEAT_INTERVAL_MS = 85L
+    }
+
     private val buttons = ArrayList<HudButton>()
     private var pressedButton: HudButtonId? = null
+    private var zoomRepeatId: HudButtonId? = null
 
     private val topBarRect = RectF()
     private val telemetryRect = RectF()
@@ -67,8 +86,8 @@ class HudOverlayView @JvmOverloads constructor(
     private val modeSwitcherRect = RectF()
     private val modeThumbRect = RectF()
 
-    private var safeTop = GlassTheme.dp(context, 28f)
-    private var safeBottom = GlassTheme.dp(context, 16f)
+    private var safeTop = GlassTheme.dp(context, 24f)
+    private var safeBottom = GlassTheme.dp(context, 14f)
 
     private var activeMode: ControlMode = ControlMode.SWIPE_360
     private var modeSlideFraction: Float = 0f // 0f = SWIPE_360, 1f = NOTATION_KEYPAD
@@ -80,37 +99,44 @@ class HudOverlayView @JvmOverloads constructor(
     // Paints
     private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = GlassTheme.TEXT_PRIMARY
-        textSize = GlassTheme.sp(context, 14.5f)
+        textSize = GlassTheme.sp(context, 14f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
     private val finishBadgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = GlassTheme.ACCENT_CYAN
-        textSize = GlassTheme.sp(context, 10.5f)
+        color = GlassTheme.ACCENT_AMBER
+        textSize = GlassTheme.sp(context, 10f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
     private val timerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = GlassTheme.TEXT_PRIMARY
-        textSize = GlassTheme.sp(context, 15.5f)
+        textSize = GlassTheme.sp(context, 14.5f)
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
     private val metricPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = GlassTheme.TEXT_SECONDARY
-        textSize = GlassTheme.sp(context, 11.5f)
+        textSize = GlassTheme.sp(context, 11f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.RIGHT
     }
     private val solvedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = GlassTheme.ACCENT_AMBER
-        textSize = GlassTheme.sp(context, 13.5f)
+        textSize = GlassTheme.sp(context, 12.5f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
     private val segmentTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = GlassTheme.sp(context, 12f)
+        textSize = GlassTheme.sp(context, 11.5f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
     private val quickBtnTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = GlassTheme.sp(context, 11.5f)
+        textSize = GlassTheme.sp(context, 11f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val questionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = GlassTheme.ACCENT_AMBER
+        textSize = GlassTheme.sp(context, 16f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
@@ -130,6 +156,14 @@ class HudOverlayView @JvmOverloads constructor(
     }
     private val tmpRect = RectF()
     private val iconPath = Path()
+
+    private val zoomRepeatRunnable = object : Runnable {
+        override fun run() {
+            val id = zoomRepeatId ?: return
+            fireZoom(id)
+            postDelayed(this, ZOOM_REPEAT_INTERVAL_MS)
+        }
+    }
 
     private val frameTicker = object : Runnable {
         override fun run() {
@@ -162,13 +196,24 @@ class HudOverlayView @JvmOverloads constructor(
         keypadView.visibility = View.GONE
         val keypadParams = LayoutParams(
             LayoutParams.MATCH_PARENT,
-            GlassTheme.dp(context, 198f).toInt(),
+            GlassTheme.dp(context, 172f).toInt(),
             Gravity.BOTTOM
         )
         addView(keypadView, keypadParams)
 
         val sheetParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         addView(selectorSheet, sheetParams)
+    }
+
+    private fun dp(value: Float): Float = GlassTheme.dp(context, value)
+
+    /** Menutup selector bila sedang terbuka. Mengembalikan true jika back sudah ditangani. */
+    fun handleBackPress(): Boolean {
+        if (selectorSheet.isShowing) {
+            selectorSheet.hide()
+            return true
+        }
+        return false
     }
 
     override fun onAttachedToWindow() {
@@ -178,20 +223,25 @@ class HudOverlayView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        stopZoomRepeat()
         removeCallbacks(frameTicker)
         super.onDetachedFromWindow()
     }
 
     @Suppress("DEPRECATION")
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        val topInset: Float
+        val bottomInset: Float
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val sys = insets.getInsets(WindowInsets.Type.systemBars())
-            safeTop = max(GlassTheme.dp(context, 14f), sys.top.toFloat() + GlassTheme.dp(context, 8f))
-            safeBottom = max(GlassTheme.dp(context, 12f), sys.bottom.toFloat() + GlassTheme.dp(context, 10f))
+            val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            topInset = sys.top.toFloat()
+            bottomInset = sys.bottom.toFloat()
         } else {
-            safeTop = max(GlassTheme.dp(context, 14f), insets.systemWindowInsetTop.toFloat() + GlassTheme.dp(context, 8f))
-            safeBottom = max(GlassTheme.dp(context, 12f), insets.systemWindowInsetBottom.toFloat() + GlassTheme.dp(context, 10f))
+            topInset = insets.systemWindowInsetTop.toFloat()
+            bottomInset = insets.systemWindowInsetBottom.toFloat()
         }
+        safeTop = max(dp(10f), topInset + dp(6f))
+        safeBottom = max(dp(10f), bottomInset + dp(8f))
         rebuildHudLayout()
         return super.onApplyWindowInsets(insets)
     }
@@ -206,18 +256,17 @@ class HudOverlayView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val sidePad = GlassTheme.dp(context, 14f)
-        val gap = GlassTheme.dp(context, 8f)
+        val sidePad = dp(12f)
+        val gap = dp(6f)
         buttons.clear()
 
-        // 1. TOP BAR GLASS
-        val topBarH = GlassTheme.dp(context, 52f)
-        val iconBtnSize = GlassTheme.dp(context, 38f)
+        // 1. BARIS ATAS: selector + ikon kamera/audio/bantuan
+        val topBarH = dp(44f)
+        val iconBtnSize = dp(34f)
         val rightIconsWidth = iconBtnSize * 3f + gap * 2f
         val selectorRight = w - sidePad - rightIconsWidth - gap
 
         topBarRect.set(sidePad, safeTop, max(sidePad + 120f, selectorRight), safeTop + topBarH)
-        // Bagi dua zona klik di topBarRect: nama Rubik (atas) & badge Material PBR (bawah)
         buttons.add(HudButton(HudButtonId.SELECTOR_PUZZLE, RectF(topBarRect.left, topBarRect.top, topBarRect.right, topBarRect.centerY() + 2f)))
         buttons.add(HudButton(HudButtonId.SELECTOR_FINISH, RectF(topBarRect.left, topBarRect.centerY() + 2f, topBarRect.right, topBarRect.bottom)))
 
@@ -229,17 +278,22 @@ class HudOverlayView @JvmOverloads constructor(
         buttons.add(HudButton(HudButtonId.TOGGLE_AUDIO, RectF(audLeft, iconTop, audLeft + iconBtnSize, iconTop + iconBtnSize)))
         buttons.add(HudButton(HudButtonId.OPEN_TUTORIAL, RectF(tutLeft, iconTop, tutLeft + iconBtnSize, iconTop + iconBtnSize)))
 
-        // 2. TELEMETRY PILL & SOLVED BANNER
-        val teleTop = topBarRect.bottom + GlassTheme.dp(context, 8f)
-        val teleH = GlassTheme.dp(context, 36f)
-        telemetryRect.set(sidePad, teleTop, w - sidePad, teleTop + teleH)
+        // 2. BARIS KEDUA: telemetri (kiri) + zoom [-][+] tepat di bawah tombol kamera (kanan)
+        val rowTop = topBarRect.bottom + gap
+        val rowH = dp(30f)
+        val zoomBtnW = (rightIconsWidth - gap) * 0.5f
+        val zoomLeft = camLeft
+        telemetryRect.set(sidePad, rowTop, max(sidePad + 80f, zoomLeft - gap), rowTop + rowH)
+        buttons.add(HudButton(HudButtonId.ZOOM_OUT, RectF(zoomLeft, rowTop, zoomLeft + zoomBtnW, rowTop + rowH)))
+        buttons.add(HudButton(HudButtonId.ZOOM_IN, RectF(zoomLeft + zoomBtnW + gap, rowTop, zoomLeft + zoomBtnW * 2f + gap, rowTop + rowH)))
 
-        val bannerTop = telemetryRect.bottom + GlassTheme.dp(context, 8f)
-        val bannerH = GlassTheme.dp(context, 36f)
-        solvedBannerRect.set(sidePad + GlassTheme.dp(context, 18f), bannerTop, w - sidePad - GlassTheme.dp(context, 18f), bannerTop + bannerH)
+        // Banner selesai (hanya tampil saat solved)
+        val bannerTop = telemetryRect.bottom + gap
+        val bannerH = dp(28f)
+        solvedBannerRect.set(sidePad + dp(16f), bannerTop, w - sidePad - dp(16f), bannerTop + bannerH)
 
-        // 3. BOTTOM CONTROLS (Mode Switcher + Quick Action Bar + Keypad Space)
-        val keypadH = GlassTheme.dp(context, 198f)
+        // 3. DOCK BAWAH: satu baris (mode + 4 aksi) + keypad (opsional)
+        val keypadH = dp(172f)
         val lp = keypadView.layoutParams as LayoutParams
         lp.height = keypadH.toInt()
         lp.leftMargin = sidePad.toInt()
@@ -247,15 +301,22 @@ class HudOverlayView @JvmOverloads constructor(
         lp.bottomMargin = safeBottom.toInt()
         keypadView.layoutParams = lp
 
-        val bottomDockAnchor = if (activeMode == ControlMode.NOTATION_KEYPAD) {
-            h - safeBottom - keypadH - GlassTheme.dp(context, 8f)
+        val dockBottom = if (activeMode == ControlMode.NOTATION_KEYPAD) {
+            h - safeBottom - keypadH - dp(6f)
         } else {
             h - safeBottom
         }
+        val dockH = dp(38f)
+        val dockTop = dockBottom - dockH
 
-        val quickH = GlassTheme.dp(context, 38f)
-        val quickTop = bottomDockAnchor - quickH
-        val quickW = (w - sidePad * 2f - gap * 3f) / 4f
+        val modeW = min(dp(128f), w * 0.36f)
+        modeSwitcherRect.set(sidePad, dockTop, sidePad + modeW, dockBottom)
+        buttons.add(HudButton(HudButtonId.MODE_SWIPE, RectF(modeSwitcherRect.left, modeSwitcherRect.top, modeSwitcherRect.centerX(), modeSwitcherRect.bottom)))
+        buttons.add(HudButton(HudButtonId.MODE_KEYPAD, RectF(modeSwitcherRect.centerX(), modeSwitcherRect.top, modeSwitcherRect.right, modeSwitcherRect.bottom)))
+        updateModeThumbRect()
+
+        val quickLeft = modeSwitcherRect.right + gap
+        val quickW = (w - sidePad - quickLeft - gap * 3f) / 4f
         val quickIds = listOf(
             HudButtonId.ACTION_SCRAMBLE,
             HudButtonId.ACTION_HINT,
@@ -263,20 +324,13 @@ class HudOverlayView @JvmOverloads constructor(
             HudButtonId.ACTION_RESET
         )
         for (i in quickIds.indices) {
-            val l = sidePad + i * (quickW + gap)
-            buttons.add(HudButton(quickIds[i], RectF(l, quickTop, l + quickW, quickTop + quickH)))
+            val l = quickLeft + i * (quickW + gap)
+            buttons.add(HudButton(quickIds[i], RectF(l, dockTop, l + quickW, dockBottom)))
         }
-
-        val modeH = GlassTheme.dp(context, 40f)
-        val modeTop = quickTop - gap - modeH
-        modeSwitcherRect.set(sidePad, modeTop, w - sidePad, modeTop + modeH)
-        buttons.add(HudButton(HudButtonId.MODE_SWIPE, RectF(modeSwitcherRect.left, modeSwitcherRect.top, modeSwitcherRect.centerX(), modeSwitcherRect.bottom)))
-        buttons.add(HudButton(HudButtonId.MODE_KEYPAD, RectF(modeSwitcherRect.centerX(), modeSwitcherRect.top, modeSwitcherRect.right, modeSwitcherRect.bottom)))
-        updateModeThumbRect()
     }
 
     private fun updateModeThumbRect() {
-        val inset = GlassTheme.dp(context, 4f)
+        val inset = dp(3f)
         val halfW = (modeSwitcherRect.width() - inset * 2f) * 0.5f
         val left = modeSwitcherRect.left + inset + halfW * modeSlideFraction
         modeThumbRect.set(left, modeSwitcherRect.top + inset, left + halfW, modeSwitcherRect.bottom - inset)
@@ -287,67 +341,100 @@ class HudOverlayView @JvmOverloads constructor(
         super.dispatchDraw(canvas)
     }
 
+    private fun centeredBaseline(centerY: Float, paint: Paint): Float =
+        centerY - (paint.descent() + paint.ascent()) * 0.5f
+
+    /** Menggambar teks; bila lebih lebar dari [maxW], ukuran teks dikecilkan sementara agar muat. */
+    private fun drawTextFit(canvas: Canvas, text: String, x: Float, baselineY: Float, maxW: Float, paint: Paint) {
+        val base = paint.textSize
+        val measured = paint.measureText(text)
+        if (maxW > 0f && measured > maxW) {
+            paint.textSize = base * (maxW / measured)
+        }
+        canvas.drawText(text, x, baselineY, paint)
+        paint.textSize = base
+    }
+
     private fun drawHudChrome(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
         val snap = lastSnapshot
 
-        // --- TOP BAR: Selector Rubik & Material ---
+        // --- TOP BAR: selector Rubik & Material ---
         val topPressed = pressedButton == HudButtonId.SELECTOR_PUZZLE || pressedButton == HudButtonId.SELECTOR_FINISH
         GlassTheme.drawGlassPanel(
             canvas = canvas,
             rect = topBarRect,
-            cornerRadius = GlassTheme.dp(context, 15f),
+            cornerRadius = dp(14f),
             accentColor = GlassTheme.ACCENT_CYAN,
             isPressed = topPressed,
             elevated = true
         )
 
-        val pad = GlassTheme.dp(context, 12f)
-        val titleY = topBarRect.top + GlassTheme.dp(context, 21f)
-        canvas.drawText("${snap.puzzleType.displayName}  ▾", topBarRect.left + pad, titleY, titlePaint)
+        val pad = dp(12f)
+        val textMaxW = topBarRect.width() - pad * 2f
+        drawTextFit(
+            canvas,
+            "${snap.puzzleType.displayName}  ▾",
+            topBarRect.left + pad,
+            topBarRect.top + dp(18f),
+            textMaxW,
+            titlePaint
+        )
 
         dotPaint.color = GlassTheme.ACCENT_AMBER
-        val dotY = topBarRect.bottom - GlassTheme.dp(context, 12f)
-        canvas.drawCircle(topBarRect.left + pad + 4f, dotY - 3f, GlassTheme.dp(context, 3.5f), dotPaint)
-        finishBadgePaint.color = GlassTheme.ACCENT_AMBER
-        canvas.drawText("PBR: ${snap.finish.displayName}", topBarRect.left + pad + GlassTheme.dp(context, 13f), dotY, finishBadgePaint)
+        val dotY = topBarRect.bottom - dp(9f)
+        canvas.drawCircle(topBarRect.left + pad + dp(3f), dotY - dp(3.5f), dp(3f), dotPaint)
+        drawTextFit(
+            canvas,
+            "PBR: ${snap.finish.displayName}",
+            topBarRect.left + pad + dp(12f),
+            dotY,
+            textMaxW - dp(12f),
+            finishBadgePaint
+        )
 
-        // --- TOP RIGHT ICON BUTTONS ---
+        // --- IKON KANAN ATAS + ZOOM ---
         drawIconButton(canvas, HudButtonId.RESET_CAMERA)
         drawIconButton(canvas, HudButtonId.TOGGLE_AUDIO)
         drawIconButton(canvas, HudButtonId.OPEN_TUTORIAL)
+        drawIconButton(canvas, HudButtonId.ZOOM_OUT)
+        drawIconButton(canvas, HudButtonId.ZOOM_IN)
 
         // --- TELEMETRY PILL ---
+        val solvedNow = snap.isSolved && snap.moveCount > 0
         GlassTheme.drawGlassPanel(
             canvas = canvas,
             rect = telemetryRect,
             cornerRadius = telemetryRect.height() * 0.5f,
-            accentColor = if (snap.isSolved && snap.moveCount > 0) GlassTheme.ACCENT_EMERALD else null,
+            accentColor = if (solvedNow) GlassTheme.ACCENT_EMERALD else null,
             elevated = true
         )
 
-        val teleCy = telemetryRect.centerY() - (timerPaint.descent() + timerPaint.ascent()) * 0.5f
+        val teleCy = centeredBaseline(telemetryRect.centerY(), timerPaint)
         val timerText = if (snap.isInspecting) {
             timerPaint.color = GlassTheme.ACCENT_AMBER
             "INSPEKSI ${snap.inspectionRemainingSec}s"
         } else {
-            timerPaint.color = if (snap.isSolved && snap.moveCount > 0) GlassTheme.ACCENT_EMERALD else GlassTheme.TEXT_PRIMARY
+            timerPaint.color = if (solvedNow) GlassTheme.ACCENT_EMERALD else GlassTheme.TEXT_PRIMARY
             GlassTheme.formatTimer(snap.elapsedMillis)
         }
-        canvas.drawText(timerText, telemetryRect.left + GlassTheme.dp(context, 14f), teleCy, timerPaint)
+        val inPad = dp(12f)
+        canvas.drawText(timerText, telemetryRect.left + inPad, teleCy, timerPaint)
 
         val tps = if (snap.elapsedMillis > 100L && snap.moveCount > 0) {
             snap.moveCount / (snap.elapsedMillis / 1000.0)
         } else {
             0.0
         }
-        metricPaint.textAlign = Paint.Align.RIGHT
-        val rightMetrics = String.format(Locale.US, "%d Gerak  •  %.1f TPS", snap.moveCount, tps)
-        val metCy = telemetryRect.centerY() - (metricPaint.descent() + metricPaint.ascent()) * 0.5f
-        canvas.drawText(rightMetrics, telemetryRect.right - GlassTheme.dp(context, 14f), metCy, metricPaint)
+        val fullMetrics = String.format(Locale.US, "%d gerak • %.1f TPS", snap.moveCount, tps)
+        val shortMetrics = String.format(Locale.US, "%d gerak", snap.moveCount)
+        val metricAvail = telemetryRect.width() - inPad * 2f - timerPaint.measureText(timerText) - dp(8f)
+        val metricsText = if (metricPaint.measureText(fullMetrics) <= metricAvail) fullMetrics else shortMetrics
+        val metCy = centeredBaseline(telemetryRect.centerY(), metricPaint)
+        drawTextFit(canvas, metricsText, telemetryRect.right - inPad, metCy, max(0f, metricAvail), metricPaint)
 
-        // --- SOLVED CELEBRATION BANNER ---
-        if (snap.isSolved && snap.moveCount > 0) {
+        // --- SOLVED BANNER ---
+        if (solvedNow) {
             GlassTheme.drawGlassPanel(
                 canvas = canvas,
                 rect = solvedBannerRect,
@@ -356,16 +443,18 @@ class HudOverlayView @JvmOverloads constructor(
                 isPressed = true,
                 elevated = true
             )
-            val banY = solvedBannerRect.centerY() - (solvedPaint.descent() + solvedPaint.ascent()) * 0.5f
-            canvas.drawText(
-                "★ RUBIK SELESAI • ${GlassTheme.formatTimer(snap.elapsedMillis)} (${snap.moveCount} Gerak) ★",
+            val banY = centeredBaseline(solvedBannerRect.centerY(), solvedPaint)
+            drawTextFit(
+                canvas,
+                "★ SELESAI • ${GlassTheme.formatTimer(snap.elapsedMillis)} • ${snap.moveCount} gerak ★",
                 solvedBannerRect.centerX(),
                 banY,
+                solvedBannerRect.width() - dp(20f),
                 solvedPaint
             )
         }
 
-        // --- MODE SWITCHER SEGMENTED PILL ---
+        // --- MODE SWITCHER ---
         GlassTheme.drawGlassPanel(
             canvas = canvas,
             rect = modeSwitcherRect,
@@ -382,12 +471,13 @@ class HudOverlayView @JvmOverloads constructor(
             isPressed = true
         )
 
-        val segY = modeSwitcherRect.centerY() - (segmentTextPaint.descent() + segmentTextPaint.ascent()) * 0.5f
+        val segY = centeredBaseline(modeSwitcherRect.centerY(), segmentTextPaint)
+        val segMaxW = modeSwitcherRect.width() * 0.5f - dp(10f)
         segmentTextPaint.color = if (activeMode == ControlMode.SWIPE_360) GlassTheme.TEXT_PRIMARY else GlassTheme.TEXT_SECONDARY
-        canvas.drawText("360° Swipe", modeSwitcherRect.left + modeSwitcherRect.width() * 0.25f, segY, segmentTextPaint)
+        drawTextFit(canvas, "360°", modeSwitcherRect.left + modeSwitcherRect.width() * 0.25f, segY, segMaxW, segmentTextPaint)
 
         segmentTextPaint.color = if (activeMode == ControlMode.NOTATION_KEYPAD) GlassTheme.TEXT_PRIMARY else GlassTheme.TEXT_SECONDARY
-        canvas.drawText("Keypad Notasi", modeSwitcherRect.left + modeSwitcherRect.width() * 0.75f, segY, segmentTextPaint)
+        drawTextFit(canvas, "Keypad", modeSwitcherRect.left + modeSwitcherRect.width() * 0.75f, segY, segMaxW, segmentTextPaint)
 
         // --- QUICK ACTION ROW ---
         drawQuickAction(canvas, HudButtonId.ACTION_SCRAMBLE, "Acak", GlassTheme.ACCENT_CYAN, enabled = true)
@@ -402,12 +492,13 @@ class HudOverlayView @JvmOverloads constructor(
         val accent = when (id) {
             HudButtonId.TOGGLE_AUDIO -> if (isAudioEnabled) GlassTheme.ACCENT_EMERALD else GlassTheme.ACCENT_CORAL
             HudButtonId.OPEN_TUTORIAL -> GlassTheme.ACCENT_AMBER
+            HudButtonId.ZOOM_IN, HudButtonId.ZOOM_OUT -> if (isPressed) GlassTheme.ACCENT_CYAN else null
             else -> null
         }
         GlassTheme.drawGlassPanel(
             canvas = canvas,
             rect = btn.rect,
-            cornerRadius = GlassTheme.dp(context, 12f),
+            cornerRadius = dp(12f),
             accentColor = accent,
             isPressed = isPressed,
             elevated = true
@@ -415,7 +506,7 @@ class HudOverlayView @JvmOverloads constructor(
 
         val cx = btn.rect.centerX()
         val cy = btn.rect.centerY()
-        val r = GlassTheme.dp(context, 7.5f)
+        val r = dp(7.5f)
         iconPaint.color = GlassTheme.TEXT_PRIMARY
 
         when (id) {
@@ -425,6 +516,15 @@ class HudOverlayView @JvmOverloads constructor(
                 canvas.drawArc(tmpRect, 25f, 300f, false, iconPaint)
                 canvas.drawLine(cx + r * 0.6f, cy - r * 0.55f, cx + r * 0.95f, cy - r * 0.15f, iconPaint)
                 canvas.drawLine(cx + r * 0.6f, cy - r * 0.55f, cx + r * 0.25f, cy - r * 0.2f, iconPaint)
+            }
+
+            HudButtonId.ZOOM_OUT -> {
+                canvas.drawLine(cx - r * 0.8f, cy, cx + r * 0.8f, cy, iconPaint)
+            }
+
+            HudButtonId.ZOOM_IN -> {
+                canvas.drawLine(cx - r * 0.8f, cy, cx + r * 0.8f, cy, iconPaint)
+                canvas.drawLine(cx, cy - r * 0.8f, cx, cy + r * 0.8f, iconPaint)
             }
 
             HudButtonId.TOGGLE_AUDIO -> {
@@ -451,13 +551,8 @@ class HudOverlayView @JvmOverloads constructor(
             }
 
             HudButtonId.OPEN_TUTORIAL -> {
-                val qPaint = Paint(titlePaint).apply {
-                    color = GlassTheme.ACCENT_AMBER
-                    textAlign = Paint.Align.CENTER
-                    textSize = GlassTheme.sp(context, 16f)
-                }
-                val qy = cy - (qPaint.descent() + qPaint.ascent()) * 0.5f
-                canvas.drawText("?", cx, qy, qPaint)
+                val qy = centeredBaseline(cy, questionPaint)
+                canvas.drawText("?", cx, qy, questionPaint)
             }
 
             else -> Unit
@@ -476,14 +571,14 @@ class HudOverlayView @JvmOverloads constructor(
         GlassTheme.drawGlassPanel(
             canvas = canvas,
             rect = btn.rect,
-            cornerRadius = GlassTheme.dp(context, 11f),
+            cornerRadius = dp(11f),
             accentColor = if (enabled) GlassTheme.withAlpha(accent, 0.72f) else null,
             isPressed = isPressed,
             elevated = true
         )
         quickBtnTextPaint.color = if (enabled) GlassTheme.TEXT_PRIMARY else GlassTheme.TEXT_MUTED
-        val ty = btn.rect.centerY() - (quickBtnTextPaint.descent() + quickBtnTextPaint.ascent()) * 0.5f
-        canvas.drawText(label, btn.rect.centerX(), ty, quickBtnTextPaint)
+        val ty = centeredBaseline(btn.rect.centerY(), quickBtnTextPaint)
+        drawTextFit(canvas, label, btn.rect.centerX(), ty, btn.rect.width() - dp(6f), quickBtnTextPaint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -495,11 +590,20 @@ class HudOverlayView @JvmOverloads constructor(
                 val hit = hitTestButton(x, y)
                 if (hit != null) {
                     pressedButton = hit.id
+                    if (hit.id == HudButtonId.ZOOM_IN || hit.id == HudButtonId.ZOOM_OUT) {
+                        startZoomRepeat(hit.id)
+                    }
                     invalidate()
                     return true
                 }
-                // Kembalikan false agar sentuhan di area 3D diteruskan ke GLSurfaceView
+                // Area kosong / viewport 3D: kembalikan false agar diteruskan ke GLSurfaceView.
                 return false
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // Jari kedua hanya dikonsumsi bila jari pertama sedang menekan tombol HUD.
+                // Selain itu false -> pinch zoom tetap sampai ke renderer.
+                return pressedButton != null
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -507,6 +611,7 @@ class HudOverlayView @JvmOverloads constructor(
                     val current = hitTestButton(x, y)
                     if (current?.id != pressedButton) {
                         pressedButton = null
+                        stopZoomRepeat()
                         invalidate()
                     }
                     return true
@@ -517,15 +622,20 @@ class HudOverlayView @JvmOverloads constructor(
             MotionEvent.ACTION_UP -> {
                 val active = pressedButton
                 pressedButton = null
+                stopZoomRepeat()
                 invalidate()
-                if (active != null && hitTestButton(x, y)?.id == active) {
-                    handleButtonClick(active)
+                if (active != null) {
+                    val isZoom = active == HudButtonId.ZOOM_IN || active == HudButtonId.ZOOM_OUT
+                    if (!isZoom && hitTestButton(x, y)?.id == active) {
+                        handleButtonClick(active)
+                    }
                     return true
                 }
                 return false
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                stopZoomRepeat()
                 if (pressedButton != null) {
                     pressedButton = null
                     invalidate()
@@ -540,6 +650,26 @@ class HudOverlayView @JvmOverloads constructor(
     private fun hitTestButton(x: Float, y: Float): HudButton? =
         buttons.firstOrNull { it.rect.contains(x, y) }
 
+    private fun fireZoom(id: HudButtonId) {
+        when (id) {
+            HudButtonId.ZOOM_IN -> onZoomIn?.invoke()
+            HudButtonId.ZOOM_OUT -> onZoomOut?.invoke()
+            else -> Unit
+        }
+    }
+
+    private fun startZoomRepeat(id: HudButtonId) {
+        stopZoomRepeat()
+        zoomRepeatId = id
+        fireZoom(id)
+        postDelayed(zoomRepeatRunnable, ZOOM_REPEAT_DELAY_MS)
+    }
+
+    private fun stopZoomRepeat() {
+        zoomRepeatId = null
+        removeCallbacks(zoomRepeatRunnable)
+    }
+
     private fun handleButtonClick(id: HudButtonId) {
         when (id) {
             HudButtonId.SELECTOR_PUZZLE -> selectorSheet.show(initialTab = 0)
@@ -547,6 +677,9 @@ class HudOverlayView @JvmOverloads constructor(
             HudButtonId.RESET_CAMERA -> onResetCamera?.invoke()
             HudButtonId.TOGGLE_AUDIO -> onToggleAudio?.invoke()
             HudButtonId.OPEN_TUTORIAL -> onOpenTutorial?.invoke()
+
+            // Zoom ditangani di ACTION_DOWN (tekan-tahan = zoom berulang)
+            HudButtonId.ZOOM_IN, HudButtonId.ZOOM_OUT -> Unit
 
             HudButtonId.MODE_SWIPE -> setControlMode(ControlMode.SWIPE_360)
             HudButtonId.MODE_KEYPAD -> setControlMode(ControlMode.NOTATION_KEYPAD)

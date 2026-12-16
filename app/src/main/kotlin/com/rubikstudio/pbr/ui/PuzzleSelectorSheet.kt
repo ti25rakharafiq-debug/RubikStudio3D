@@ -3,7 +3,6 @@ package com.rubikstudio.pbr.ui
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
@@ -28,7 +27,11 @@ import kotlin.math.sin
 
 /**
  * Modal drawer glassmorphic slide-up untuk memilih seluruh 12 jenis Rubik
- * (dengan ikon geometris custom) dan 6 tema material PBR reflektif.
+ * (ikon geometris custom, badge kategori, jumlah keping, deskripsi, indikator kesulitan)
+ * dan 6 tema material PBR reflektif.
+ *
+ * Saat memilih 3×3 Mirror Blocks dengan finish bawaan (Crystal Glass) yang belum dipilih manual,
+ * finish otomatis menjadi Mirror Titanium (monokrom metalik) agar tampil seperti Mirror Cube asli.
  */
 class PuzzleSelectorSheet @JvmOverloads constructor(
     context: Context,
@@ -46,14 +49,83 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         val rect: RectF
     )
 
+    private data class PuzzleInfo(
+        val category: String,
+        val pieces: String,
+        val description: String,
+        val accentOverride: Int? = null
+    )
+
+    private val puzzleInfoMap: Map<PuzzleType, PuzzleInfo> = mapOf(
+        PuzzleType.CUBE_2X2 to PuzzleInfo(
+            "KUBIK NxN", "8 keping",
+            "8 sudut tanpa pusat & tepi. Cepat dan cocok untuk pemula; 3,67 juta kombinasi."
+        ),
+        PuzzleType.CUBE_3X3 to PuzzleInfo(
+            "KUBIK NxN", "26 keping",
+            "Standar WCA: 8 sudut, 12 tepi, 6 pusat tetap. Sekitar 4,3×10¹⁹ kombinasi."
+        ),
+        PuzzleType.CUBE_4X4 to PuzzleInfo(
+            "KUBIK NxN", "56 keping",
+            "Pusat dan tepi harus dipasangkan, tanpa pusat tetap. Ada kasus paritas OLL/PLL."
+        ),
+        PuzzleType.CUBE_5X5 to PuzzleInfo(
+            "KUBIK NxN", "98 keping",
+            "Pusat tetap kembali dengan 3 tepi per sisi. Menguji reduksi dan presisi."
+        ),
+        PuzzleType.CUBE_6X6 to PuzzleInfo(
+            "KUBIK NxN", "152 keping",
+            "Pusat 4×4 per sisi dan 4 keping tiap tepi. Kubus raksasa penuh kesabaran."
+        ),
+        PuzzleType.MIRROR_3X3 to PuzzleInfo(
+            "MOD • METALIK", "26 keping",
+            "Satu warna perak metalik. Keping berbeda ukuran, dikenali dari bentuknya.",
+            accentOverride = 0xFFCBD5E1.toInt()
+        ),
+        PuzzleType.WINDMILL_3X3 to PuzzleInfo(
+            "MOD KUBIK", "26 keping",
+            "Irisan diagonal ala kincir. Bentuk keping berubah setiap lapisan diputar."
+        ),
+        PuzzleType.SPHERE_3X3 to PuzzleInfo(
+            "MOD KUBIK", "26 keping",
+            "Mekanisme 3×3 dalam cangkang bola kaca. Putaran terasa mulus dan membulat."
+        ),
+        PuzzleType.PYRAMINX to PuzzleInfo(
+            "POLIHEDRAL", "14 keping",
+            "Tetrahedron dengan 4 sumbu putar, 4 pucuk, 6 tepi. 933 ribu kombinasi."
+        ),
+        PuzzleType.MASTERMORPHIX to PuzzleInfo(
+            "POLIHEDRAL", "4 warna",
+            "Piramida bersisi lengkung 4 warna. Keping berubah bentuk saat diputar."
+        ),
+        PuzzleType.SKEWB to PuzzleInfo(
+            "POLIHEDRAL", "14 keping",
+            "4 sumbu putar 120° lewat sudut, dengan potongan berlian di tiap sisi."
+        ),
+        PuzzleType.MEGAMINX to PuzzleInfo(
+            "POLIHEDRAL", "62 keping",
+            "Dodekahedron 12 sisi dan 12 warna: 20 sudut, 30 tepi, sekitar 10⁶⁸ kombinasi."
+        )
+    )
+
+    private fun infoFor(puzzle: PuzzleType): PuzzleInfo =
+        puzzleInfoMap[puzzle] ?: PuzzleInfo("RUBIK", "-", puzzle.subtitle)
+
     var onDismissed: (() -> Unit)? = null
 
     var isShowing: Boolean = false
         private set
 
+    private val defaultFinish = FinishMaterial.CRYSTAL_GLASS
+
     private var activeTab: Int = 0 // 0 = 12 Rubik, 1 = 6 Material PBR
     private var selectedPuzzle: PuzzleType = PuzzleType.CUBE_3X3
     private var selectedFinish: FinishMaterial = FinishMaterial.CRYSTAL_GLASS
+
+    // Kebijakan finish otomatis untuk Mirror Blocks
+    private var finishChosenExplicitly = false
+    private var autoMirrorApplied = false
+    private var finishBeforeAutoMirror: FinishMaterial = FinishMaterial.CRYSTAL_GLASS
 
     private var openProgress: Float = 0f // 0f = tertutup, 1f = terbuka penuh
     private var sheetAnimator: ValueAnimator? = null
@@ -67,6 +139,7 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
 
     private val puzzleSlots = ArrayList<PuzzleCardSlot>()
     private val finishSlots = ArrayList<FinishCardSlot>()
+    private val descLines = HashMap<PuzzleType, List<String>>()
 
     private var scrollOffsetY = 0f
     private var maxScrollY = 0f
@@ -103,9 +176,29 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         color = GlassTheme.TEXT_SECONDARY
         textSize = GlassTheme.sp(context, 10.5f)
     }
+    private val cardDescPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = GlassTheme.TEXT_SECONDARY
+        textSize = GlassTheme.sp(context, 9.5f)
+    }
+    private val metaRightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = GlassTheme.TEXT_SECONDARY
+        textSize = GlassTheme.sp(context, 9.5f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.RIGHT
+    }
+    private val chipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = GlassTheme.sp(context, 8.5f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val diffLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = GlassTheme.sp(context, 9.5f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
     private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = GlassTheme.sp(context, 9.5f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.RIGHT
     }
     private val iconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -117,6 +210,8 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
     }
     private val iconPath = Path()
     private val tmpRect = RectF()
+    private val cardRect = RectF()
+    private val chipRect = RectF()
 
     init {
         visibility = GONE
@@ -176,12 +271,52 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         rebuildLayout()
     }
 
+    private fun wrapLines(text: String, paint: Paint, maxWidth: Float, maxLines: Int): List<String> {
+        val lines = ArrayList<String>()
+        val words = text.split(' ')
+        var current = ""
+        var index = 0
+        while (index < words.size) {
+            val word = words[index]
+            val candidate = if (current.isEmpty()) word else "$current $word"
+            if (current.isEmpty() || paint.measureText(candidate) <= maxWidth) {
+                current = candidate
+                index++
+            } else {
+                lines.add(current)
+                current = ""
+                if (lines.size >= maxLines) break
+            }
+        }
+        if (current.isNotEmpty() && lines.size < maxLines) {
+            lines.add(current)
+        }
+        if (index < words.size && lines.isNotEmpty()) {
+            var last = lines[lines.lastIndex]
+            while (last.isNotEmpty() && paint.measureText("$last…") > maxWidth) {
+                last = last.dropLast(1)
+            }
+            lines[lines.lastIndex] = "$last…"
+        }
+        return lines
+    }
+
+    private fun drawTextFitLeft(canvas: Canvas, text: String, x: Float, y: Float, maxW: Float, paint: Paint) {
+        val base = paint.textSize
+        val measured = paint.measureText(text)
+        if (maxW > 0f && measured > maxW) {
+            paint.textSize = base * (maxW / measured)
+        }
+        canvas.drawText(text, x, y, paint)
+        paint.textSize = base
+    }
+
     private fun rebuildLayout() {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val sheetTop = h * 0.14f
+        val sheetTop = h * 0.12f
         sheetRect.set(0f, sheetTop, w, h + GlassTheme.dp(context, 20f))
 
         val pad = GlassTheme.dp(context, 16f)
@@ -192,8 +327,8 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         val closeSize = GlassTheme.dp(context, 32f)
         closeBtnRect.set(w - pad - closeSize, sheetTop + GlassTheme.dp(context, 18f), w - pad, sheetTop + GlassTheme.dp(context, 18f) + closeSize)
 
-        val tabTop = closeBtnRect.bottom + GlassTheme.dp(context, 12f)
-        val tabH = GlassTheme.dp(context, 38f)
+        val tabTop = closeBtnRect.bottom + GlassTheme.dp(context, 10f)
+        val tabH = GlassTheme.dp(context, 36f)
         val gap = GlassTheme.dp(context, 10f)
         val tabW = (w - pad * 2f - gap) * 0.5f
         tab0Rect.set(pad, tabTop, pad + tabW, tabTop + tabH)
@@ -205,13 +340,20 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
 
         puzzleSlots.clear()
         finishSlots.clear()
+        descLines.clear()
 
         val cols = 2
         val cardW = (contentClipRect.width() - gap) * 0.5f
 
+        // Pembungkusan teks deskripsi per kartu (di-cache, bukan dihitung tiap frame)
+        val descMaxW = cardW - GlassTheme.dp(context, 10f) * 2f
+        for (p in PuzzleType.values()) {
+            descLines[p] = wrapLines(infoFor(p).description, cardDescPaint, descMaxW, 3)
+        }
+
         if (activeTab == 0) {
             val puzzles = PuzzleType.values()
-            val cardH = GlassTheme.dp(context, 98f)
+            val cardH = GlassTheme.dp(context, 136f)
             for (i in puzzles.indices) {
                 val r = i / cols
                 val c = i % cols
@@ -308,23 +450,39 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         canvas.drawText(label, rect.centerX(), ty, tabPaint)
     }
 
+    private fun difficultyLabel(stars: Int): String = when (stars.coerceIn(1, 5)) {
+        1 -> "Pemula"
+        2 -> "Mudah"
+        3 -> "Menengah"
+        4 -> "Sulit"
+        else -> "Pakar"
+    }
+
+    private fun difficultyColor(stars: Int): Int = when (stars.coerceIn(1, 5)) {
+        1, 2 -> GlassTheme.ACCENT_EMERALD
+        3 -> GlassTheme.ACCENT_AMBER
+        else -> GlassTheme.ACCENT_CORAL
+    }
+
     private fun drawPuzzleCards(canvas: Canvas) {
         val corner = GlassTheme.dp(context, 15f)
         val pad = GlassTheme.dp(context, 10f)
-        val iconSize = GlassTheme.dp(context, 42f)
+        val iconSize = GlassTheme.dp(context, 40f)
 
         for (slot in puzzleSlots) {
-            tmpRect.set(
+            cardRect.set(
                 slot.rect.left,
                 slot.rect.top - scrollOffsetY,
                 slot.rect.right,
                 slot.rect.bottom - scrollOffsetY
             )
-            if (tmpRect.bottom < contentClipRect.top || tmpRect.top > contentClipRect.bottom) continue
+            if (cardRect.bottom < contentClipRect.top || cardRect.top > contentClipRect.bottom) continue
 
-            val isSelected = slot.puzzle == selectedPuzzle
-            val isPressed = slot.puzzle == pressedPuzzle && !isDraggingScroll
-            val familyAccent = when (slot.puzzle.family) {
+            val puzzle = slot.puzzle
+            val info = infoFor(puzzle)
+            val isSelected = puzzle == selectedPuzzle
+            val isPressed = puzzle == pressedPuzzle && !isDraggingScroll
+            val familyAccent = info.accentOverride ?: when (puzzle.family) {
                 PuzzleFamily.CUBIC -> GlassTheme.ACCENT_CYAN
                 PuzzleFamily.CUBIC_MOD -> GlassTheme.ACCENT_AMBER
                 PuzzleFamily.POLYHEDRAL -> GlassTheme.ACCENT_EMERALD
@@ -332,41 +490,91 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
 
             GlassTheme.drawGlassPanel(
                 canvas = canvas,
-                rect = tmpRect,
+                rect = cardRect,
                 cornerRadius = corner,
                 accentColor = if (isSelected) GlassTheme.ACCENT_CYAN else if (isPressed) familyAccent else null,
                 isPressed = isPressed || isSelected
             )
 
-            // Gambar ikon geometris 3D unik di sebelah kiri kartu
-            val iconLeft = tmpRect.left + pad
-            val iconTop = tmpRect.top + pad
+            // Ikon geometris di kiri atas
             drawPuzzleGeometricIcon(
                 canvas = canvas,
-                puzzle = slot.puzzle,
-                cx = iconLeft + iconSize * 0.5f,
-                cy = iconTop + iconSize * 0.5f,
+                puzzle = puzzle,
+                cx = cardRect.left + pad + iconSize * 0.5f,
+                cy = cardRect.top + pad + iconSize * 0.5f,
                 radius = iconSize * 0.45f
             )
 
-            // Rating bintang kesulitan di kanan atas kartu
-            val stars = "★".repeat(slot.puzzle.difficultyStars.coerceIn(1, 5))
-            badgePaint.color = GlassTheme.ACCENT_AMBER
-            badgePaint.textAlign = Paint.Align.RIGHT
-            canvas.drawText(stars, tmpRect.right - pad, tmpRect.top + pad + GlassTheme.dp(context, 10f), badgePaint)
+            // Badge kategori (chip) di kanan atas
+            val rightEdge = cardRect.right - pad
+            val chipW = chipPaint.measureText(info.category) + GlassTheme.dp(context, 12f)
+            chipRect.set(
+                rightEdge - chipW,
+                cardRect.top + pad,
+                rightEdge,
+                cardRect.top + pad + GlassTheme.dp(context, 15f)
+            )
+            GlassTheme.drawGlassChip(canvas, chipRect, familyAccent, filled = isSelected)
+            chipPaint.color = familyAccent
+            canvas.drawText(
+                info.category,
+                chipRect.centerX(),
+                chipRect.centerY() - (chipPaint.descent() + chipPaint.ascent()) * 0.5f,
+                chipPaint
+            )
 
+            // Jumlah keping + penanda aktif
+            metaRightPaint.color = GlassTheme.TEXT_SECONDARY
+            canvas.drawText(info.pieces, rightEdge, cardRect.top + pad + GlassTheme.dp(context, 28f), metaRightPaint)
             if (isSelected) {
-                badgePaint.color = GlassTheme.ACCENT_CYAN
-                canvas.drawText("AKTIF", tmpRect.right - pad, tmpRect.top + pad + GlassTheme.dp(context, 23f), badgePaint)
+                metaRightPaint.color = GlassTheme.ACCENT_CYAN
+                canvas.drawText("AKTIF", rightEdge, cardRect.top + pad + GlassTheme.dp(context, 40f), metaRightPaint)
             }
 
-            // Nama Rubik & subjudul
-            val textX = tmpRect.left + pad
-            val titleY = tmpRect.bottom - GlassTheme.dp(context, 24f)
-            canvas.drawText(slot.puzzle.displayName, textX, titleY, cardTitlePaint)
+            // Nama
+            val textX = cardRect.left + pad
+            val textMaxW = cardRect.width() - pad * 2f
+            drawTextFitLeft(
+                canvas,
+                puzzle.displayName,
+                textX,
+                cardRect.top + GlassTheme.dp(context, 70f),
+                textMaxW,
+                cardTitlePaint
+            )
 
-            val subY = tmpRect.bottom - GlassTheme.dp(context, 10f)
-            canvas.drawText(slot.puzzle.subtitle, textX, subY, cardSubPaint)
+            // Deskripsi (maks. 3 baris)
+            val lines = descLines[puzzle].orEmpty()
+            for (i in lines.indices) {
+                canvas.drawText(
+                    lines[i],
+                    textX,
+                    cardRect.top + GlassTheme.dp(context, 83f + i * 11.5f),
+                    cardDescPaint
+                )
+            }
+
+            // Indikator kesulitan: 5 segmen + label
+            val stars = puzzle.difficultyStars.coerceIn(1, 5)
+            val diffColor = difficultyColor(stars)
+            val segW = GlassTheme.dp(context, 9f)
+            val segH = GlassTheme.dp(context, 4f)
+            val segGap = GlassTheme.dp(context, 3f)
+            val rowCy = cardRect.top + GlassTheme.dp(context, 123f)
+            iconFillPaint.shader = null
+            for (s in 0 until 5) {
+                val l = textX + s * (segW + segGap)
+                tmpRect.set(l, rowCy - segH * 0.5f, l + segW, rowCy + segH * 0.5f)
+                iconFillPaint.color = if (s < stars) diffColor else 0x33FFFFFF
+                canvas.drawRoundRect(tmpRect, segH * 0.5f, segH * 0.5f, iconFillPaint)
+            }
+            diffLabelPaint.color = diffColor
+            canvas.drawText(
+                difficultyLabel(stars),
+                textX + 5 * segW + 4 * segGap + GlassTheme.dp(context, 7f),
+                rowCy + GlassTheme.dp(context, 3.5f),
+                diffLabelPaint
+            )
         }
     }
 
@@ -494,7 +702,7 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
     }
 
     private fun drawMirrorBlocksIcon(canvas: Canvas, cx: Float, cy: Float, r: Float) {
-        // Tiga blok titanium bertingkat asimetris
+        // Tiga blok perak metalik monokrom bertingkat asimetris
         val blocks = listOf(
             RectF(cx - r * 0.9f, cy - r * 0.5f, cx - r * 0.1f, cy + r * 0.85f),
             RectF(cx - r * 0.25f, cy - r * 0.95f, cx + r * 0.45f, cy + r * 0.65f),
@@ -612,42 +820,60 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         val orbRadius = GlassTheme.dp(context, 18f)
 
         for (slot in finishSlots) {
-            tmpRect.set(
+            cardRect.set(
                 slot.rect.left,
                 slot.rect.top - scrollOffsetY,
                 slot.rect.right,
                 slot.rect.bottom - scrollOffsetY
             )
-            if (tmpRect.bottom < contentClipRect.top || tmpRect.top > contentClipRect.bottom) continue
+            if (cardRect.bottom < contentClipRect.top || cardRect.top > contentClipRect.bottom) continue
 
             val isSelected = slot.finish == selectedFinish
             val isPressed = slot.finish == pressedFinish && !isDraggingScroll
+            val isRecommended = selectedPuzzle == PuzzleType.MIRROR_3X3 &&
+                slot.finish == FinishMaterial.MIRROR_TITANIUM
 
             GlassTheme.drawGlassPanel(
                 canvas = canvas,
-                rect = tmpRect,
+                rect = cardRect,
                 cornerRadius = corner,
-                accentColor = if (isSelected) GlassTheme.ACCENT_AMBER else null,
+                accentColor = if (isSelected) GlassTheme.ACCENT_AMBER else if (isRecommended) GlassTheme.ACCENT_VIOLET else null,
                 isPressed = isPressed || isSelected
             )
 
             // Bola pratinjau material PBR
-            val orbCx = tmpRect.left + pad + orbRadius
-            val orbCy = tmpRect.top + pad + orbRadius
+            val orbCx = cardRect.left + pad + orbRadius
+            val orbCy = cardRect.top + pad + orbRadius
             drawMaterialOrb(canvas, slot.finish, orbCx, orbCy, orbRadius)
 
             if (isSelected) {
                 badgePaint.color = GlassTheme.ACCENT_AMBER
-                badgePaint.textAlign = Paint.Align.RIGHT
-                canvas.drawText("DIPAKAI", tmpRect.right - pad, tmpRect.top + pad + GlassTheme.dp(context, 11f), badgePaint)
+                canvas.drawText("DIPAKAI", cardRect.right - pad, cardRect.top + pad + GlassTheme.dp(context, 11f), badgePaint)
+            } else if (isRecommended) {
+                badgePaint.color = GlassTheme.ACCENT_VIOLET
+                canvas.drawText("DISARANKAN", cardRect.right - pad, cardRect.top + pad + GlassTheme.dp(context, 11f), badgePaint)
             }
 
-            val titleY = tmpRect.bottom - GlassTheme.dp(context, 28f)
-            canvas.drawText(slot.finish.displayName, tmpRect.left + pad, titleY, cardTitlePaint)
+            val titleY = cardRect.bottom - GlassTheme.dp(context, 28f)
+            drawTextFitLeft(
+                canvas,
+                slot.finish.displayName,
+                cardRect.left + pad,
+                titleY,
+                cardRect.width() - pad * 2f,
+                cardTitlePaint
+            )
 
             val specText = "Metal ${(slot.finish.metallic * 100).toInt()}% • Coat ${(slot.finish.clearcoat * 100).toInt()}%"
-            val subY = tmpRect.bottom - GlassTheme.dp(context, 12f)
-            canvas.drawText(specText, tmpRect.left + pad, subY, cardSubPaint)
+            val subY = cardRect.bottom - GlassTheme.dp(context, 12f)
+            drawTextFitLeft(
+                canvas,
+                specText,
+                cardRect.left + pad,
+                subY,
+                cardRect.width() - pad * 2f,
+                cardSubPaint
+            )
         }
     }
 
@@ -675,6 +901,34 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
 
         iconStrokePaint.color = GlassTheme.withAlpha(colors[0], 0.75f)
         canvas.drawCircle(cx, cy, r, iconStrokePaint)
+    }
+
+    /**
+     * Mirror Blocks di dunia nyata berwarna perak metalik monokrom. Bila pengguna memilih puzzle ini
+     * dan finish masih bawaan (belum dipilih manual), otomatis pakai Mirror Titanium. Saat pindah ke puzzle
+     * lain dan finish masih hasil otomatis tadi, finish dikembalikan ke sebelumnya.
+     */
+    private fun applyFinishPolicyForPuzzle(puzzle: PuzzleType) {
+        val ctrl = controller ?: return
+        val currentFinish = try {
+            ctrl.getSnapshot().finish
+        } catch (_: Throwable) {
+            selectedFinish
+        }
+        if (puzzle == PuzzleType.MIRROR_3X3) {
+            if (!finishChosenExplicitly && currentFinish == defaultFinish) {
+                finishBeforeAutoMirror = currentFinish
+                autoMirrorApplied = true
+                selectedFinish = FinishMaterial.MIRROR_TITANIUM
+                ctrl.selectFinish(FinishMaterial.MIRROR_TITANIUM)
+            }
+        } else if (autoMirrorApplied) {
+            autoMirrorApplied = false
+            if (currentFinish == FinishMaterial.MIRROR_TITANIUM) {
+                selectedFinish = finishBeforeAutoMirror
+                ctrl.selectFinish(finishBeforeAutoMirror)
+            }
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -756,12 +1010,15 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
                         if (hit == pressedPuzzle && hit != null) {
                             selectedPuzzle = hit
                             controller?.selectPuzzle(hit)
+                            applyFinishPolicyForPuzzle(hit)
                             hide()
                         }
                     } else if (activeTab == 1 && pressedFinish != null) {
                         val hit = hitTestFinish(x, y + scrollOffsetY)
                         if (hit == pressedFinish && hit != null) {
                             selectedFinish = hit
+                            finishChosenExplicitly = true
+                            autoMirrorApplied = false
                             controller?.selectFinish(hit)
                             hide()
                         }

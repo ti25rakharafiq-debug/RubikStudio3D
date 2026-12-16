@@ -18,7 +18,7 @@ import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.atan
-import kotlin.math.tan
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
@@ -26,10 +26,10 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tan
 
 /**
  * SATU-SATUNYA tempat yang menyentuh bentuk field kontrak core/engine.
- * Jika field di repo berbeda, cukup ubah fungsi-fungsi di sini.
  */
 private object ContractAdapter {
     @Volatile
@@ -104,6 +104,14 @@ private object ContractAdapter {
 }
 
 private val PIF: Float = Math.PI.toFloat()
+private val TWO_PIF: Float = (Math.PI * 2.0).toFloat()
+
+private fun wrapAngle(a: Float): Float {
+    var r = a % TWO_PIF
+    if (r > PIF) r -= TWO_PIF
+    if (r < -PIF) r += TWO_PIF
+    return r
+}
 
 /** Quaternion (x, y, z, w) ringan untuk orientasi kamera. */
 private object QuatMath {
@@ -157,7 +165,7 @@ private class GpuMesh(val vao: Int, val indexCount: Int)
 
 private class PickHit(val cubieId: Int, val normal: FloatArray, val point: FloatArray)
 
-private enum class TouchMode { NONE, PIECE_PENDING, PIECE_DONE, ORBIT, PINCH }
+private enum class TouchMode { NONE, PIECE_PENDING, PIECE_DONE, ORBIT, TWO_FINGER }
 
 /** Memilih konfigurasi EGL ES3 dengan MSAA (fallback bertahap ke tanpa MSAA). */
 private class MsaaConfigChooser(private val samples: Int) : GLSurfaceView.EGLConfigChooser {
@@ -191,10 +199,12 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         const val SWIPE_THRESHOLD_PX = 18f
         private const val FOV_Y_DEG = 56f
         private const val MAX_RATIO = 3.8f
-        private const val INERTIA_DAMPING = 2.8f
-        private const val RESET_DURATION_SEC = 0.65f
+        private const val INERTIA_DAMPING = 4.2f
+        private const val RESET_DURATION_SEC = 0.55f
         private const val FLOOR_HALF_SIZE = 7.5f
-        private const val MAX_ANG_VEL = 12f
+        private const val MAX_ANG_VEL = 11f
+        private const val DEFAULT_YAW = -0.65f
+        private const val DEFAULT_PITCH = 0.48f
     }
 
     /** Tampilkan inti mekanik hitam + cincin emas/krom. */
@@ -202,11 +212,13 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
     @Volatile var coreScale: Float = 1f
 
     // ---------------- state kamera (dilindungi lock) ----------------
+    // Menggunakan dekomposisi horizon-locked (yaw, pitch, roll) sehingga orbit 1-jari tidak pernah
+    // menumpuk kemiringan sumbu Z (anti-nyerong), sedangkan 2-jari mengontrol zoom + roll + orbit 360°.
     private val lock = Any()
-    private val defaultQ: FloatArray = QuatMath.normalize(
-        QuatMath.mul(QuatMath.axisAngle(1f, 0f, 0f, 0.5f), QuatMath.axisAngle(0f, 1f, 0f, -0.65f))
-    )
-    private var camQ: FloatArray = defaultQ.copyOf()
+    private var yaw = DEFAULT_YAW
+    private var pitch = DEFAULT_PITCH
+    private var roll = 0f
+    private var camQ: FloatArray = composeCamQ(DEFAULT_YAW, DEFAULT_PITCH, 0f)
     private var zoom = 1f // rasio jarak terhadap jarak default
     @Volatile private var minRatio = 0.2f
     private var radius = 2.6f
@@ -216,12 +228,14 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
     private var lastTapTime = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
-    private var angVelX = 0f
-    private var angVelY = 0f
+    private var velYaw = 0f
+    private var velPitch = 0f
     private var dragging = false
     private var resetting = false
     private var resetT = 0f
-    private var resetFromQ: FloatArray = defaultQ.copyOf()
+    private var resetFromYaw = DEFAULT_YAW
+    private var resetFromPitch = DEFAULT_PITCH
+    private var resetFromRoll = 0f
     private var resetFromZoom = 1f
     private var viewportW = 1
     private var viewportH = 1
@@ -242,7 +256,6 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
     private val noColors = FloatArray(48)
     private var lastFrameNs = 0L
     private var floorY = -1.6f
-    private var floorInitCount = -1
 
     // ---------------- picking ----------------
     private val meshCache = ConcurrentHashMap<String, MeshData>()
@@ -259,7 +272,17 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
     private var hitCubieId = -1
     private var hitNormal = FloatArray(3)
     private var hitPoint = FloatArray(3)
-    private var pinchLast = 0f
+    private var pinchLastDist = 0f
+    private var pinchLastAngle = 0f
+    private var pinchLastMidX = 0f
+    private var pinchLastMidY = 0f
+
+    private fun composeCamQ(y: Float, p: Float, r: Float): FloatArray {
+        val qYaw = QuatMath.axisAngle(0f, 1f, 0f, y)
+        val qPitch = QuatMath.axisAngle(1f, 0f, 0f, p)
+        val qRoll = QuatMath.axisAngle(0f, 0f, 1f, r)
+        return QuatMath.normalize(QuatMath.mul(qRoll, QuatMath.mul(qPitch, qYaw)))
+    }
 
     // =====================================================================
     // API publik
@@ -283,18 +306,23 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         }
     }
 
+    fun zoomIn() = zoomBy(1.18f)
+    fun zoomOut() = zoomBy(1f / 1.18f)
+
     /** 1.0 = tampilan default; > 1 lebih dekat; < 1 lebih jauh. */
     fun getZoomRatio(): Float = synchronized(lock) { 1f / zoom }
 
     /** Animasi mulus kembali ke orientasi & zoom awal. */
     fun resetCamera() {
         synchronized(lock) {
-            resetFromQ = camQ.copyOf()
+            resetFromYaw = wrapAngle(yaw)
+            resetFromPitch = wrapAngle(pitch)
+            resetFromRoll = wrapAngle(roll)
             resetFromZoom = zoom
             resetT = 0f
             resetting = true
-            angVelX = 0f
-            angVelY = 0f
+            velYaw = 0f
+            velPitch = 0f
         }
     }
 
@@ -521,13 +549,20 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
     }
 
     // =====================================================================
-    // Kamera
+    // Kamera 360° Horizon-Locked (Anti-Nyerong)
     // =====================================================================
 
-    private fun applyRotation(ax: Float, ay: Float) {
-        val qy = QuatMath.axisAngle(0f, 1f, 0f, ay)
-        val qx = QuatMath.axisAngle(1f, 0f, 0f, ax)
-        camQ = QuatMath.normalize(QuatMath.mul(QuatMath.mul(qy, qx), camQ))
+    /** Menerapkan geseran layar (dx, dy) dalam radian ke (yaw, pitch) tanpa menghasilkan roll liar. */
+    private fun applyScreenOrbit(dYawScreen: Float, dPitchScreen: Float) {
+        val cr = cos(roll)
+        val sr = sin(roll)
+        // Kompensasi bila pengguna sengaja memutar roll dengan 2 jari agar arah geser layar tetap konsisten
+        val sdx = dYawScreen * cr + dPitchScreen * sr
+        val sdy = -dYawScreen * sr + dPitchScreen * cr
+        pitch = wrapAngle(pitch + sdy)
+        val hemi = if (cos(pitch) >= 0f) 1f else -1f
+        yaw = wrapAngle(yaw + sdx * hemi)
+        camQ = composeCamQ(yaw, pitch, roll)
     }
 
     private fun stepCamera(dt: Float) {
@@ -536,19 +571,30 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                 resetT += dt / RESET_DURATION_SEC
                 val t = min(resetT, 1f)
                 val e = t * t * (3f - 2f * t)
-                camQ = QuatMath.slerp(resetFromQ, defaultQ, e)
+                yaw = resetFromYaw + wrapAngle(DEFAULT_YAW - resetFromYaw) * e
+                pitch = resetFromPitch + wrapAngle(DEFAULT_PITCH - resetFromPitch) * e
+                roll = resetFromRoll + wrapAngle(0f - resetFromRoll) * e
+                camQ = composeCamQ(yaw, pitch, roll)
                 zoom = resetFromZoom + (1f - resetFromZoom) * e
-                angVelX = 0f; angVelY = 0f
-                if (t >= 1f) resetting = false
+                velYaw = 0f; velPitch = 0f
+                if (t >= 1f) {
+                    yaw = DEFAULT_YAW
+                    pitch = DEFAULT_PITCH
+                    roll = 0f
+                    camQ = composeCamQ(yaw, pitch, roll)
+                    resetting = false
+                }
             } else if (!dragging) {
-                val speed = hypot(angVelX, angVelY)
-                if (speed > 0.02f) {
-                    applyRotation(angVelX * dt, angVelY * dt)
+                val speed = hypot(velYaw, velPitch)
+                if (speed > 0.015f) {
+                    pitch = wrapAngle(pitch + velPitch * dt)
+                    yaw = wrapAngle(yaw + velYaw * dt)
+                    camQ = composeCamQ(yaw, pitch, roll)
                     val decay = exp(-INERTIA_DAMPING * dt)
-                    angVelX *= decay
-                    angVelY *= decay
+                    velYaw *= decay
+                    velPitch *= decay
                 } else {
-                    angVelX = 0f; angVelY = 0f
+                    velYaw = 0f; velPitch = 0f
                 }
             }
         }
@@ -676,7 +722,6 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                 k += 3
             }
             if (cT < bestT) {
-                // normal lokal (menghadap pengamat) -> opsional snap ke sumbu dominan
                 var nl = floatArrayOf(cN[0], cN[1], cN[2])
                 val nlLen = sqrt(nl[0] * nl[0] + nl[1] * nl[1] + nl[2] * nl[2])
                 if (nlLen < 1e-12f) continue
@@ -692,7 +737,6 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                         else -> floatArrayOf(0f, 0f, if (nl[2] >= 0f) 1f else -1f)
                     }
                 }
-                // normal dunia = (M^-1)^T * n
                 var wx = inv[0] * nl[0] + inv[1] * nl[1] + inv[2] * nl[2]
                 var wy = inv[4] * nl[0] + inv[5] * nl[1] + inv[6] * nl[2]
                 var wz = inv[8] * nl[0] + inv[9] * nl[1] + inv[10] * nl[2]
@@ -711,12 +755,17 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
     }
 
     // =====================================================================
-    // Gesture
+    // Gesture (1-Jari Orbit / Swipe + 2-Jari Pinch, Twist & Orbit 360°)
     // =====================================================================
 
     private fun pointerDistance(e: MotionEvent): Float {
         if (e.pointerCount < 2) return 0f
         return hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
+    }
+
+    private fun pointerAngle(e: MotionEvent): Float {
+        if (e.pointerCount < 2) return 0f
+        return atan2(e.getY(1) - e.getY(0), e.getX(1) - e.getX(0))
     }
 
     private fun resolveSwipe(x: Float, y: Float) {
@@ -738,7 +787,6 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
             }
         }
         if (dir == null || sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]) < 1e-4f) {
-            // fallback: vektor geser layar via sumbu kanan/atas kamera
             val rot = FloatArray(16)
             synchronized(lock) { System.arraycopy(camRot, 0, rot, 0, 16) }
             val sdx = x - downX
@@ -767,7 +815,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                 lastX = event.x; lastY = event.y
                 lastMoveTime = event.eventTime
                 synchronized(lock) {
-                    angVelX = 0f; angVelY = 0f
+                    velYaw = 0f; velPitch = 0f
                     resetting = false
                     dragging = true
                 }
@@ -794,9 +842,19 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
             MotionEvent.ACTION_POINTER_DOWN -> {
                 tapCandidate = false
                 if (event.pointerCount >= 2) {
-                    touchMode = TouchMode.PINCH
-                    pinchLast = pointerDistance(event)
-                    synchronized(lock) { angVelX = 0f; angVelY = 0f }
+                    // 2 jari di layar (baik dari area kosong maupun dari atas kubus):
+                    // aktifkan mode 2-jari presisi (cubit zoom + putar twist + geser orbit 360°).
+                    touchMode = TouchMode.TWO_FINGER
+                    pinchLastDist = pointerDistance(event)
+                    pinchLastAngle = pointerAngle(event)
+                    pinchLastMidX = (event.getX(0) + event.getX(1)) * 0.5f
+                    pinchLastMidY = (event.getY(0) + event.getY(1)) * 0.5f
+                    lastMoveTime = event.eventTime
+                    synchronized(lock) {
+                        velYaw = 0f; velPitch = 0f
+                        resetting = false
+                        dragging = true
+                    }
                 }
             }
             MotionEvent.ACTION_MOVE -> {
@@ -814,23 +872,49 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                         val dtSec = max((event.eventTime - lastMoveTime) / 1000f, 0.001f)
                         var scale = PIF
                         synchronized(lock) { scale = PIF / min(viewportW, viewportH).toFloat() }
-                        val ax = dy * scale
-                        val ay = dx * scale
+                        val dYawScreen = dx * scale
+                        val dPitchScreen = dy * scale
                         synchronized(lock) {
-                            applyRotation(ax, ay)
-                            angVelX = (angVelX * 0.5f + 0.5f * (ax / dtSec)).coerceIn(-MAX_ANG_VEL, MAX_ANG_VEL)
-                            angVelY = (angVelY * 0.5f + 0.5f * (ay / dtSec)).coerceIn(-MAX_ANG_VEL, MAX_ANG_VEL)
+                            val prevYaw = yaw
+                            val prevPitch = pitch
+                            applyScreenOrbit(dYawScreen, dPitchScreen)
+                            val actualDYaw = wrapAngle(yaw - prevYaw)
+                            val actualDPitch = wrapAngle(pitch - prevPitch)
+                            velYaw = (velYaw * 0.45f + 0.55f * (actualDYaw / dtSec)).coerceIn(-MAX_ANG_VEL, MAX_ANG_VEL)
+                            velPitch = (velPitch * 0.45f + 0.55f * (actualDPitch / dtSec)).coerceIn(-MAX_ANG_VEL, MAX_ANG_VEL)
                         }
                         lastX = event.x; lastY = event.y
                         lastMoveTime = event.eventTime
                     }
-                    TouchMode.PINCH -> {
-                        val dist = pointerDistance(event)
-                        if (pinchLast > 1f && dist > 1f) {
+                    TouchMode.TWO_FINGER -> {
+                        if (event.pointerCount >= 2) {
+                            val dist = pointerDistance(event)
+                            val angle = pointerAngle(event)
+                            val midX = (event.getX(0) + event.getX(1)) * 0.5f
+                            val midY = (event.getY(0) + event.getY(1)) * 0.5f
+
+                            val dMidX = midX - pinchLastMidX
+                            val dMidY = midY - pinchLastMidY
+                            val dTwist = wrapAngle(angle - pinchLastAngle)
+
+                            var scale = PIF
+                            synchronized(lock) { scale = PIF / min(viewportW, viewportH).toFloat() }
+
                             synchronized(lock) {
-                                zoom = (zoom * pinchLast / dist).coerceIn(minRatio, MAX_RATIO)
+                                // 1. Zoom cubit halus
+                                if (pinchLastDist > 1f && dist > 1f) {
+                                    zoom = (zoom * pinchLastDist / dist).coerceIn(minRatio, MAX_RATIO)
+                                }
+                                // 2. Putar 2-jari (roll sesuai arah putaran kedua jari)
+                                roll = wrapAngle(roll - dTwist)
+                                // 3. Geser titik tengah 2 jari = orbit 360° presisi ke segala arah
+                                applyScreenOrbit(dMidX * scale * 1.15f, dMidY * scale * 1.15f)
                             }
-                            pinchLast = dist
+                            pinchLastDist = dist
+                            pinchLastAngle = angle
+                            pinchLastMidX = midX
+                            pinchLastMidY = midY
+                            lastMoveTime = event.eventTime
                         }
                     }
                     else -> {}
@@ -843,7 +927,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                     lastY = event.getY(remaining)
                     lastMoveTime = event.eventTime
                     touchMode = TouchMode.ORBIT
-                    synchronized(lock) { angVelX = 0f; angVelY = 0f }
+                    synchronized(lock) { velYaw = 0f; velPitch = 0f }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -855,8 +939,8 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                 }
                 synchronized(lock) {
                     dragging = false
-                    if (event.eventTime - lastMoveTime > 90L || touchMode != TouchMode.ORBIT) {
-                        angVelX = 0f; angVelY = 0f
+                    if (event.eventTime - lastMoveTime > 85L || touchMode != TouchMode.ORBIT) {
+                        velYaw = 0f; velPitch = 0f
                     }
                 }
                 touchMode = TouchMode.NONE

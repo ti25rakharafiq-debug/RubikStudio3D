@@ -1,5 +1,6 @@
 package com.rubikstudio.pbr.render
 
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -73,6 +74,96 @@ private fun newell(p: List<FloatArray>): FloatArray {
     return floatArrayOf(nx, ny, nz)
 }
 
+/** Rotasi vektor p dengan rotasi terpendek yang memetakan vektor satuan from ke vektor satuan to. */
+private fun rotateFromTo(p: FloatArray, from: FloatArray, to: FloatArray): FloatArray {
+    val a = vNorm(from)
+    val b = vNorm(to)
+    val d = vDot(a, b)
+    if (d > 0.999999f) return p.copyOf()
+    if (d < -0.999999f) {
+        var ax = vCross(a, floatArrayOf(1f, 0f, 0f))
+        if (vLen(ax) < 1e-4f) ax = vCross(a, floatArrayOf(0f, 1f, 0f))
+        ax = vNorm(ax)
+        // Rotasi 180 derajat terhadap ax: 2*(ax.p)*ax - p
+        return vSub(vMul(ax, 2f * vDot(ax, p)), p)
+    }
+    val c = vCross(a, b)
+    val s = sqrt((1f + d) * 2f)
+    val invS = 1f / s
+    val qx = c[0] * invS
+    val qy = c[1] * invS
+    val qz = c[2] * invS
+    val qw = s * 0.5f
+    val qv = floatArrayOf(qx, qy, qz)
+    val t = vMul(vCross(qv, p), 2f)
+    return vAdd(vAdd(p, vMul(t, qw)), vCross(qv, t))
+}
+
+/** Setengah-ruang n . x <= d */
+private class HalfSpace(val n: FloatArray, val d: Float)
+
+/** Pemecah polihedron konveks eksak dari perpotongan bidang setengah-ruang n_i . x <= d_i. */
+private fun polyhedronFromPlanes(planes: List<HalfSpace>): Pair<Array<FloatArray>, List<IntArray>> {
+    val m = planes.size
+    val verts = ArrayList<FloatArray>()
+    for (i in 0 until m) {
+        val n1 = planes[i].n; val d1 = planes[i].d
+        for (j in i + 1 until m) {
+            val n2 = planes[j].n; val d2 = planes[j].d
+            val c23 = vCross(n2, floatArrayOf(0f, 0f, 0f))
+            for (k in j + 1 until m) {
+                val n3 = planes[k].n; val d3 = planes[k].d
+                val n2xn3 = vCross(n2, n3)
+                val det = vDot(n1, n2xn3)
+                if (abs(det) < 1e-6f) continue
+                val n3xn1 = vCross(n3, n1)
+                val n1xn2 = vCross(n1, n2)
+                val p = vMul(
+                    vAdd(vAdd(vMul(n2xn3, d1), vMul(n3xn1, d2)), vMul(n1xn2, d3)),
+                    1f / det
+                )
+                var inside = true
+                for (q in 0 until m) {
+                    if (vDot(planes[q].n, p) > planes[q].d + 1e-4f) {
+                        inside = false
+                        break
+                    }
+                }
+                if (!inside) continue
+                var dup = false
+                for (ex in verts) {
+                    if (vLen(vSub(ex, p)) < 1e-3f) {
+                        dup = true
+                        break
+                    }
+                }
+                if (!dup) verts.add(p)
+            }
+        }
+    }
+
+    val faces = ArrayList<IntArray>()
+    for (q in 0 until m) {
+        val n = planes[q].n
+        val d = planes[q].d
+        val onPlane = ArrayList<Int>()
+        for (vi in verts.indices) {
+            if (abs(vDot(n, verts[vi]) - d) < 1.5e-3f) onPlane.add(vi)
+        }
+        if (onPlane.size < 3) continue
+        val cen = vMean(onPlane.map { verts[it] })
+        val ref = if (abs(n[1]) < 0.9f) floatArrayOf(0f, 1f, 0f) else floatArrayOf(1f, 0f, 0f)
+        val t1 = vNorm(vCross(n, ref))
+        val t2 = vCross(n, t1)
+        val sorted = onPlane.sortedBy { idx ->
+            val rel = vSub(verts[idx], cen)
+            atan2(vDot(rel, t2), vDot(rel, t1))
+        }
+        faces.add(sorted.toIntArray())
+    }
+    return Pair(verts.toTypedArray(), faces)
+}
+
 /** Akumulator vertex/index dengan winding otomatis (dikoreksi terhadap normal vertex). */
 private class Acc {
     private var vd = FloatArray(8192)
@@ -122,6 +213,39 @@ private class Acc {
         }
     }
 
+    /** Memproyeksikan keping kubus (hx, hy, hz) ke permukaan bola sejati radius R. */
+    fun spherifyCubie(cx: Float, cy: Float, cz: Float, outerR: Float, innerR: Float) {
+        for (k in 0 until vc) {
+            val o = k * S
+            val wx = cx + vd[o]
+            val wy = cy + vd[o + 1]
+            val wz = cz + vd[o + 2]
+            val maxAxis = maxOf(abs(wx), abs(wy), abs(wz))
+            val len = max(sqrt(wx * wx + wy * wy + wz * wz), 1e-6f)
+            // Skala radial mempertahankan selisih ketinggian panel stiker di kulit bola
+            val radialScale = (outerR + (maxAxis - 1.5f) * 0.55f) / len
+            val sx = wx * radialScale
+            val sy = wy * radialScale
+            val sz = wz * radialScale
+            vd[o] = sx - cx
+            vd[o + 1] = sy - cy
+            vd[o + 2] = sz - cz
+            // Campurkan normal bola halus agar refleksi mengilap seperti bola kaca/keramik
+            val nx = sx / max(outerR, 1e-4f)
+            val ny = sy / max(outerR, 1e-4f)
+            val nz = sz / max(outerR, 1e-4f)
+            val slot = vd[o + 8]
+            val blend = if (slot >= 0f) 0.88f else 0.45f
+            val bnx = vd[o + 3] * (1f - blend) + nx * blend
+            val bny = vd[o + 4] * (1f - blend) + ny * blend
+            val bnz = vd[o + 5] * (1f - blend) + nz * blend
+            val nl = max(sqrt(bnx * bnx + bny * bny + bnz * bnz), 1e-6f)
+            vd[o + 3] = bnx / nl
+            vd[o + 4] = bny / nl
+            vd[o + 5] = bnz / nl
+        }
+    }
+
     fun quad(a: Int, b: Int, c: Int, d: Int) { tri(a, b, c); tri(a, c, d) }
 
     fun finish(snap: Boolean): MeshData {
@@ -158,49 +282,60 @@ object BevelMeshBuilder {
     const val KEY_INNER_CORE = "INNER_CORE"
 
     val ALL_KEYS: List<String> = listOf(
-        "CUBE_BEVEL", "WINDMILL_WEDGE", "SPHERE_PATCH", "TETRA_PIECE",
-        "MORPHIX_PIECE", "SKEWB_PIECE", "DODECA_PIECE", KEY_INNER_CORE
+        "CUBE_BEVEL", "WINDMILL_WEDGE", "WINDMILL_CORNER", "WINDMILL_EDGE", "WINDMILL_CENTER",
+        "SPHERE_PATCH", "TETRA_PIECE", "PYRA_TIP", "PYRA_AXIAL", "PYRA_EDGE",
+        "MORPHIX_PIECE", "MORPHIX_CORNER", "MORPHIX_EDGE", "MORPHIX_CENTER",
+        "SKEWB_PIECE", "SKEWB_CORNER", "SKEWB_CENTER",
+        "DODECA_PIECE", "DODECA_CORNER", "DODECA_EDGE", "DODECA_CENTER",
+        KEY_INNER_CORE
     )
 
-    /**
-     * Layout slot per mesh:
-     *  CUBE_BEVEL / SPHERE_PATCH : 0:+X 1:-X 2:+Y 3:-Y 4:+Z 5:-Z
-     *  WINDMILL_WEDGE : 0:cap +Z, 1:cap -Z, 2:bawah -Y, 3:kiri -X, 4:diagonal 45°
-     *  TETRA_PIECE / MORPHIX_PIECE : 0..3 = 4 sisi (kombinasi vertex 012,013,023,123)
-     *  SKEWB_PIECE : 0 = berlian atas, 1..4 = sisi miring, 5 = alas
-     *  DODECA_PIECE : 0 = pentagon atas, 1..5 = sisi, 6 = alas
-     * Slot tanpa warna dari FaceColor dirender sebagai bodi.
-     */
     fun build(meshKey: String): MeshData {
         val acc = Acc()
         var snap = false
-        when (meshKey) {
-            "CUBE_BEVEL" -> { buildCubeBevel(acc); snap = true }
-            "SPHERE_PATCH" -> { buildSpherePatch(acc); snap = true }
-            "WINDMILL_WEDGE" -> buildWindmill(acc)
-            "TETRA_PIECE" -> buildTetra(acc)
-            "MORPHIX_PIECE" -> buildMorphix(acc)
-            "SKEWB_PIECE" -> buildSkewb(acc)
-            "DODECA_PIECE" -> buildDodeca(acc)
-            KEY_INNER_CORE -> buildInnerCore(acc)
-            else -> {
-                buildCubeBevel(acc); snap = true
-                if (meshKey.startsWith("BOX_BEVEL_")) {
-                    val s = meshKey.removePrefix("BOX_BEVEL_").split("_").map { it.toInt() / 100f }
-                    acc.stretch(FloatArray(3) { (s[it] - 1f) / 2f })
-                }
+        when {
+            meshKey == "CUBE_BEVEL" -> { buildCubeBevel(acc, 0.11f); snap = true }
+            meshKey.startsWith("BOX_BEVEL_") -> {
+                buildCubeBevel(acc, 0.068f)
+                snap = true
+                val s = meshKey.removePrefix("BOX_BEVEL_").split("_").map { it.toInt() / 100f }
+                acc.stretch(FloatArray(3) { (s[it] - 1f) / 2f })
             }
+            meshKey == "SPHERE_PATCH" -> { buildSpherePatch(acc); snap = false }
+            meshKey.startsWith("SPHERE_PATCH_") -> {
+                buildCubeBevel(acc, 0.085f)
+                snap = false
+                val idx = meshKey.removePrefix("SPHERE_PATCH_").split("_").map { it.toInt() }
+                acc.spherifyCubie(idx[0] - 1f, idx[1] - 1f, idx[2] - 1f, 1.54f, 0.75f)
+            }
+            meshKey == "WINDMILL_CORNER" -> buildWindmillCorner(acc)
+            meshKey == "WINDMILL_EDGE" -> buildWindmillEdge(acc)
+            meshKey == "WINDMILL_CENTER" -> buildWindmillCenter(acc)
+            meshKey == "WINDMILL_WEDGE" -> buildWindmillCorner(acc)
+            meshKey == "PYRA_TIP" -> buildPyraminxPiece(acc, 0)
+            meshKey == "PYRA_AXIAL" -> buildPyraminxPiece(acc, 1)
+            meshKey == "PYRA_EDGE" || meshKey == "TETRA_PIECE" -> buildPyraminxPiece(acc, 2)
+            meshKey == "MORPHIX_CORNER" -> buildMorphixPiece(acc, 0)
+            meshKey == "MORPHIX_EDGE" || meshKey == "MORPHIX_PIECE" -> buildMorphixPiece(acc, 1)
+            meshKey == "MORPHIX_CENTER" -> buildMorphixPiece(acc, 2)
+            meshKey == "SKEWB_CENTER" -> buildSkewbPiece(acc, isCenter = true)
+            meshKey == "SKEWB_CORNER" || meshKey == "SKEWB_PIECE" -> buildSkewbPiece(acc, isCenter = false)
+            meshKey == "DODECA_CENTER" -> buildMegaminxPiece(acc, 0)
+            meshKey == "DODECA_EDGE" || meshKey == "DODECA_PIECE" -> buildMegaminxPiece(acc, 1)
+            meshKey == "DODECA_CORNER" -> buildMegaminxPiece(acc, 2)
+            meshKey == KEY_INNER_CORE -> buildInnerCore(acc)
+            else -> { buildCubeBevel(acc, 0.11f); snap = true }
         }
         return acc.finish(snap)
     }
 
     // ------------------------------------------------------------------
-    // Kubus berbevel: bodi rounded-box (bevel 45° bulat halus) + 6 panel timbul
+    // Kubus berbevel: bodi rounded-box + 6 panel stiker timbul
     // ------------------------------------------------------------------
-    private fun buildCubeBevel(acc: Acc) {
+    private fun buildCubeBevel(acc: Acc, bevelRadius: Float) {
         for (f in 0 until 6) {
-            roundedFace(acc, f, 0.5f, 0.11f, 4, 1, 0f, -1f)
-            stickerPlate(acc, f, 0.5f, 0.375f, 0.075f, 0.018f, 0.016f, 5)
+            roundedFace(acc, f, 0.5f, bevelRadius, 4, 1, 0f, -1f)
+            stickerPlate(acc, f, 0.5f, 0.375f, 0.072f, 0.018f, 0.016f, 5)
         }
     }
 
@@ -339,12 +474,18 @@ object BevelMeshBuilder {
     }
 
     // ------------------------------------------------------------------
-    // Polytop konveks berbevel generik (inset + chamfer 3 baris + cap sudut)
+    // Polytop konveks berbevel dengan pemetaan slot per normal sisi
     // ------------------------------------------------------------------
     private fun beveledPolytope(
-        acc: Acc, verts: Array<FloatArray>, rawFaces: List<IntArray>,
-        bevel: Float, dome: Float, rings: Int
+        acc: Acc,
+        verts: Array<FloatArray>,
+        rawFaces: List<IntArray>,
+        bevel: Float,
+        dome: Float,
+        rings: Int,
+        slotResolver: (FloatArray) -> Float
     ) {
+        if (verts.isEmpty() || rawFaces.isEmpty()) return
         val pc = vMean(verts.toList())
         val faces = ArrayList<IntArray>()
         val fn = ArrayList<FloatArray>()
@@ -358,19 +499,17 @@ object BevelMeshBuilder {
         }
         val nF = faces.size
 
-        // titik inset tiap sisi
         val q = Array(nF) { fi ->
             val f = faces[fi]
             Array(f.size) { k ->
                 val p = verts[f[k]]
                 val dir = vSub(fc[fi], p)
                 val l = vLen(dir)
-                val t = if (l < 1e-6f) 0f else min(bevel / l, 0.45f)
+                val t = if (l < 1e-6f) 0f else min(bevel / l, 0.42f)
                 vAdd(p, vMul(dir, t))
             }
         }
 
-        // permukaan atas tiap sisi (opsional cembung)
         for (fi in 0 until nF) {
             val n = fn[fi]
             val pts = q[fi]
@@ -380,22 +519,24 @@ object BevelMeshBuilder {
             val e2 = vCross(n, e1)
             var size = 0.0001f
             for (p in pts) size = max(size, vLen(vSub(p, c2)))
-            val slot = fi.toFloat()
+            val slot = slotResolver(n)
+            val faceDome = if (slot >= 0f) dome else 0f
+            val faceRings = if (slot >= 0f) rings else 1
             val cIdx = acc.vert(
-                c2[0] + n[0] * dome, c2[1] + n[1] * dome, c2[2] + n[2] * dome,
+                c2[0] + n[0] * faceDome, c2[1] + n[1] * faceDome, c2[2] + n[2] * faceDome,
                 n[0], n[1], n[2], 0.5f, 0.5f, slot, 1f
             )
-            val ringIdx = Array(rings) { IntArray(m) }
-            for (j in 1..rings) {
-                val t = j.toFloat() / rings
+            val ringIdx = Array(faceRings) { IntArray(m) }
+            for (j in 1..faceRings) {
+                val t = j.toFloat() / faceRings
                 for (i in 0 until m) {
                     val rel = vSub(pts[i], c2)
                     val rr = max(vLen(rel), 1e-5f)
                     val rd = vMul(rel, 1f / rr)
-                    val bulge = dome * (1f - t * t)
+                    val bulge = faceDome * (1f - t * t)
                     val rp = vMul(rel, t)
                     val pos = vAdd(vAdd(c2, rp), vMul(n, bulge))
-                    val nn = vNorm(vAdd(n, vMul(rd, 2f * dome * t / rr)))
+                    val nn = vNorm(vAdd(n, vMul(rd, 2f * faceDome * t / rr)))
                     ringIdx[j - 1][i] = acc.vert(
                         pos[0], pos[1], pos[2], nn[0], nn[1], nn[2],
                         vDot(rp, e1) / (2f * size) + 0.5f, vDot(rp, e2) / (2f * size) + 0.5f,
@@ -404,7 +545,7 @@ object BevelMeshBuilder {
                 }
             }
             for (i in 0 until m) acc.tri(cIdx, ringIdx[0][i], ringIdx[0][(i + 1) % m])
-            for (j in 0 until rings - 1) {
+            for (j in 0 until faceRings - 1) {
                 for (i in 0 until m) {
                     acc.quad(ringIdx[j][i], ringIdx[j][(i + 1) % m], ringIdx[j + 1][(i + 1) % m], ringIdx[j + 1][i])
                 }
@@ -476,60 +617,278 @@ object BevelMeshBuilder {
         }
     }
 
-    private fun buildWindmill(acc: Acc) {
-        val vs = arrayOf(
-            floatArrayOf(-0.5f, -0.5f, -0.5f), floatArrayOf(0.5f, -0.5f, -0.5f), floatArrayOf(-0.5f, 0.5f, -0.5f),
-            floatArrayOf(-0.5f, -0.5f, 0.5f), floatArrayOf(0.5f, -0.5f, 0.5f), floatArrayOf(-0.5f, 0.5f, 0.5f)
-        )
-        val fs = listOf(
-            intArrayOf(3, 4, 5), intArrayOf(0, 2, 1), intArrayOf(0, 1, 4, 3),
-            intArrayOf(0, 3, 5, 2), intArrayOf(1, 2, 5, 4)
-        )
-        beveledPolytope(acc, vs, fs, 0.075f, 0f, 1)
-    }
-
-    private fun tetraVerts(s: Float) = arrayOf(
-        floatArrayOf(s, s, s), floatArrayOf(s, -s, -s),
-        floatArrayOf(-s, s, -s), floatArrayOf(-s, -s, s)
-    )
-
-    private fun tetraFaces() = listOf(
-        intArrayOf(0, 1, 2), intArrayOf(0, 1, 3), intArrayOf(0, 2, 3), intArrayOf(1, 2, 3)
-    )
-
-    private fun buildTetra(acc: Acc) = beveledPolytope(acc, tetraVerts(0.55f), tetraFaces(), 0.08f, 0f, 1)
-
-    private fun buildMorphix(acc: Acc) = beveledPolytope(acc, tetraVerts(0.54f), tetraFaces(), 0.06f, 0.13f, 3)
-
-    private fun buildSkewb(acc: Acc) {
-        val vs = arrayOf(
-            floatArrayOf(0.7f, 0.5f, 0f), floatArrayOf(0f, 0.5f, 0.7f),
-            floatArrayOf(-0.7f, 0.5f, 0f), floatArrayOf(0f, 0.5f, -0.7f),
-            floatArrayOf(0.28f, -0.5f, 0f), floatArrayOf(0f, -0.5f, 0.28f),
-            floatArrayOf(-0.28f, -0.5f, 0f), floatArrayOf(0f, -0.5f, -0.28f)
-        )
-        val fs = listOf(
-            intArrayOf(0, 1, 2, 3),
-            intArrayOf(0, 1, 5, 4), intArrayOf(1, 2, 6, 5),
-            intArrayOf(2, 3, 7, 6), intArrayOf(3, 0, 4, 7),
-            intArrayOf(4, 5, 6, 7)
-        )
-        beveledPolytope(acc, vs, fs, 0.06f, 0f, 1)
-    }
-
-    private fun buildDodeca(acc: Acc) {
-        val vs = Array(10) { k ->
-            val i = k % 5
-            val ang = 2f * PIF * i / 5f + PIF / 2f
-            val top = k < 5
-            val rad = if (top) 0.62f else 0.40f
-            floatArrayOf(rad * cos(ang), if (top) 0.3f else -0.3f, rad * sin(ang))
+    /** Memetakan normal wajah keping ke daftar normal lokal stiker (0..k-1) atau SLOT_BODY (-1). */
+    private fun matchStickerSlot(faceNormal: FloatArray, targetNormals: List<FloatArray>): Float {
+        var bestIdx = -1
+        var bestDot = 0.65f
+        for (i in targetNormals.indices) {
+            val d = vDot(faceNormal, targetNormals[i])
+            if (d > bestDot) {
+                bestDot = d
+                bestIdx = i
+            }
         }
-        val fs = ArrayList<IntArray>()
-        fs.add(intArrayOf(0, 1, 2, 3, 4))
-        for (i in 0 until 5) fs.add(intArrayOf(i, (i + 1) % 5, 5 + (i + 1) % 5, 5 + i))
-        fs.add(intArrayOf(5, 6, 7, 8, 9))
-        beveledPolytope(acc, vs, fs, 0.05f, 0f, 1)
+        return if (bestIdx >= 0) bestIdx.toFloat() else SLOT_BODY
+    }
+
+    // ------------------------------------------------------------------
+    // Windmill 3x3: irisan diagonal 45° (Corner prisma segitiga, Edge trapesium asimetris, Center belah ketupat)
+    // ------------------------------------------------------------------
+    private fun cubeSlotByNormal(n: FloatArray): Float {
+        // Sisi miring 45° (+X + +Z) mendapat warna +X atau +Z sesuai orientasi luar
+        val ax = abs(n[0]); val ay = abs(n[1]); val az = abs(n[2])
+        if (ay > 0.85f) return if (n[1] > 0f) 2f else 3f
+        // Pada bidang XZ, proyeksikan ke normal kubus dominan (untuk diagonal 45° (+X,+Z) -> +X=0)
+        return if (ax >= az) {
+            if (n[0] >= 0f) 0f else 1f
+        } else {
+            if (n[2] >= 0f) 4f else 5f
+        }
+    }
+
+    private fun buildWindmillCorner(acc: Acc) {
+        // Prisma segitiga sudut: sisi -X (-0.5), sisi +Z (+0.5), bidang potong diagonal 45° (x - z = 0)
+        val vs = arrayOf(
+            floatArrayOf(-0.5f, -0.5f, -0.5f), floatArrayOf(0.5f, -0.5f, 0.5f), floatArrayOf(-0.5f, -0.5f, 0.5f),
+            floatArrayOf(-0.5f, 0.5f, -0.5f), floatArrayOf(0.5f, 0.5f, 0.5f), floatArrayOf(-0.5f, 0.5f, 0.5f)
+        )
+        val fs = listOf(
+            intArrayOf(3, 5, 4), intArrayOf(0, 1, 2),
+            intArrayOf(0, 2, 5, 3), intArrayOf(2, 1, 4, 5), intArrayOf(1, 0, 3, 4)
+        )
+        beveledPolytope(acc, vs, fs, 0.068f, 0f, 1) { n -> cubeSlotByNormal(n) }
+    }
+
+    private fun buildWindmillEdge(acc: Acc) {
+        // Prisma trapesium asimetris untuk tepi Windmill (memberikan efek shape-shifting nyata)
+        val vs = arrayOf(
+            floatArrayOf(-0.5f, -0.5f, -0.22f), floatArrayOf(0.5f, -0.5f, -0.5f),
+            floatArrayOf(0.5f, -0.5f, 0.5f), floatArrayOf(-0.5f, -0.5f, 0.5f),
+            floatArrayOf(-0.5f, 0.5f, -0.22f), floatArrayOf(0.5f, 0.5f, -0.5f),
+            floatArrayOf(0.5f, 0.5f, 0.5f), floatArrayOf(-0.5f, 0.5f, 0.5f)
+        )
+        val fs = listOf(
+            intArrayOf(4, 7, 6, 5), intArrayOf(0, 1, 2, 3),
+            intArrayOf(0, 3, 7, 4), intArrayOf(1, 5, 6, 2),
+            intArrayOf(3, 2, 6, 7), intArrayOf(0, 4, 5, 1)
+        )
+        beveledPolytope(acc, vs, fs, 0.065f, 0f, 1) { n -> cubeSlotByNormal(n) }
+    }
+
+    private fun buildWindmillCenter(acc: Acc) {
+        // Pusat lapisan tengah diputar 45° terhadap sumbu Y
+        val d = 0.66f
+        val vs = arrayOf(
+            floatArrayOf(d, -0.5f, 0f), floatArrayOf(0f, -0.5f, d),
+            floatArrayOf(-d, -0.5f, 0f), floatArrayOf(0f, -0.5f, -d),
+            floatArrayOf(d, 0.5f, 0f), floatArrayOf(0f, 0.5f, d),
+            floatArrayOf(-d, 0.5f, 0f), floatArrayOf(0f, 0.5f, -d)
+        )
+        val fs = listOf(
+            intArrayOf(4, 5, 6, 7), intArrayOf(0, 3, 2, 1),
+            intArrayOf(0, 1, 5, 4), intArrayOf(1, 2, 6, 5),
+            intArrayOf(2, 3, 7, 6), intArrayOf(3, 0, 4, 7)
+        )
+        beveledPolytope(acc, vs, fs, 0.065f, 0f, 1) { n -> cubeSlotByNormal(n) }
+    }
+
+    // ------------------------------------------------------------------
+    // Pyraminx: Tip (kind 0), Axial Center (kind 1), Edge (kind 2) -CAD Eksak
+    // ------------------------------------------------------------------
+    private fun tetraAxes(): Array<FloatArray> {
+        val k = 1f / sqrt(3f)
+        return arrayOf(
+            floatArrayOf(k, k, k),
+            floatArrayOf(k, -k, -k),
+            floatArrayOf(-k, k, -k),
+            floatArrayOf(-k, -k, k)
+        )
+    }
+
+    private fun buildPolyPieceFromWorldPlanes(
+        acc: Acc,
+        planes: List<HalfSpace>,
+        homePos: FloatArray,
+        stickerWorldNormals: List<FloatArray>,
+        bevel: Float,
+        dome: Float,
+        rings: Int
+    ) {
+        val (worldVerts, faces) = polyhedronFromPlanes(planes)
+        val up = floatArrayOf(0f, 1f, 0f)
+        val dir = vNorm(homePos)
+        // Transformasikan vertex dunia ke bingkai lokal keping (homePos -> (0,0,0), dir -> +Y)
+        val localVerts = Array(worldVerts.size) { i ->
+            rotateFromTo(vSub(worldVerts[i], homePos), dir, up)
+        }
+        val localStickers = stickerWorldNormals.map { wn -> rotateFromTo(wn, dir, up) }
+        beveledPolytope(acc, localVerts, faces, bevel, dome, rings) { fn ->
+            matchStickerSlot(fn, localStickers)
+        }
+    }
+
+    private fun buildPyraminxPiece(acc: Acc, kind: Int) {
+        val u = tetraAxes()
+        val faceN = Array(4) { vMul(u[it], -1f) }
+        val planes = ArrayList<HalfSpace>()
+        // 4 bidang sisi luar tetrahedron: dot(p, -u_i) <= 1/3
+        for (i in 0 until 4) planes.add(HalfSpace(faceN[i], 1f / 3f))
+
+        when (kind) {
+            0 -> {
+                // Tip 0: dot(p, u_0) >= 5/9 -> dot(p, -u_0) <= -5/9
+                planes.add(HalfSpace(vMul(u[0], -1f), -5f / 9f))
+                val homePos = vMul(u[0], 2f / 3f)
+                val stickers = listOf(faceN[1], faceN[2], faceN[3])
+                buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.032f, 0f, 1)
+            }
+            1 -> {
+                // Axial Center 0: 1/9 <= dot(p, u_0) <= 5/9 dan dot(p, u_j) <= 1/9 untuk j != 0
+                planes.add(HalfSpace(u[0], 5f / 9f))
+                planes.add(HalfSpace(vMul(u[0], -1f), -1f / 9f))
+                for (j in 1..3) planes.add(HalfSpace(u[j], 1f / 9f))
+                val homePos = vMul(u[0], 0.40f)
+                val stickers = listOf(faceN[1], faceN[2], faceN[3])
+                buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.028f, 0f, 1)
+            }
+            else -> {
+                // Edge (0, 1): dot(p, u_0) >= 1/9, dot(p, u_1) >= 1/9, dot(p, u_2) <= 1/9, dot(p, u_3) <= 1/9
+                planes.add(HalfSpace(vMul(u[0], -1f), -1f / 9f))
+                planes.add(HalfSpace(vMul(u[1], -1f), -1f / 9f))
+                planes.add(HalfSpace(u[2], 1f / 9f))
+                planes.add(HalfSpace(u[3], 1f / 9f))
+                val homePos = vMul(vAdd(u[0], u[1]), 0.5f)
+                val stickers = listOf(faceN[2], faceN[3])
+                buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.028f, 0f, 1)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Mastermorphix: Corner (kind 0), Edge (kind 1), Center (kind 2) - Cembung
+    // ------------------------------------------------------------------
+    private fun buildMorphixPiece(acc: Acc, kind: Int) {
+        val u = tetraAxes()
+        val faceN = Array(4) { vMul(u[it], -1f) }
+        val planes = ArrayList<HalfSpace>()
+        for (i in 0 until 4) planes.add(HalfSpace(faceN[i], 1f / 3f))
+
+        when (kind) {
+            0 -> {
+                // Corner 0: dot(p, u_0) >= 0, dot(p, u_j) <= 0.36
+                planes.add(HalfSpace(vMul(u[0], -1f), 0f))
+                for (j in 1..3) planes.add(HalfSpace(u[j], 0.36f))
+                val homePos = vMul(u[0], 0.75f)
+                val stickers = listOf(faceN[1], faceN[2], faceN[3])
+                buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.032f, 0.055f, 3)
+            }
+            1 -> {
+                // Edge (0, 1): dot(p, u_0) >= 0, dot(p, u_1) >= 0, dot(p, u_2) <= 0, dot(p, u_3) <= 0
+                planes.add(HalfSpace(vMul(u[0], -1f), 0f))
+                planes.add(HalfSpace(vMul(u[1], -1f), 0f))
+                planes.add(HalfSpace(u[2], 0f))
+                planes.add(HalfSpace(u[3], 0f))
+                val homePos = vMul(vAdd(u[0], u[1]), 0.5f)
+                val stickers = listOf(faceN[2], faceN[3])
+                buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.030f, 0.055f, 3)
+            }
+            else -> {
+                // Face Center pada sisi 0 (normal -u_0): dot(p, u_j) <= 0 untuk j = 1, 2, 3
+                for (j in 1..3) planes.add(HalfSpace(u[j], 0f))
+                val homePos = vMul(faceN[0], 1f / 3f)
+                val stickers = listOf(faceN[0])
+                buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.030f, 0.065f, 3)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Skewb: Center (piramida berlian) & Corner (tetrahedron siku-siku)
+    // ------------------------------------------------------------------
+    private fun buildSkewbPiece(acc: Acc, isCenter: Boolean) {
+        val k = 1f / sqrt(3f)
+        val diagAxes = arrayOf(
+            floatArrayOf(k, k, k),
+            floatArrayOf(-k, -k, k),
+            floatArrayOf(k, -k, -k),
+            floatArrayOf(-k, k, -k)
+        )
+        val planes = ArrayList<HalfSpace>()
+        // 6 sisi kubus unit [-1, 1]^3
+        for (f in 0 until 6) planes.add(HalfSpace(FACE_N[f], 1f))
+
+        if (isCenter) {
+            // Center +Y (face 2): dibatasi oleh 4 bidang potong diagonal melewati asal (dot <= 0)
+            for (ax in diagAxes) planes.add(HalfSpace(ax, 0f))
+            val homePos = floatArrayOf(0f, 1f, 0f)
+            val stickers = listOf(FACE_N[2]) // +Y
+            buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.055f, 0f, 1)
+        } else {
+            // Corner (+1, +1, +1): dibatasi oleh bidang potong diagonal dot(p, (k,k,k)) >= 0
+            planes.add(HalfSpace(vMul(diagAxes[0], -1f), 0f))
+            val homePos = floatArrayOf(1f, 1f, 1f)
+            val stickers = listOf(FACE_N[0], FACE_N[2], FACE_N[4]) // +X, +Y, +Z
+            buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.055f, 0f, 1)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Megaminx: Center (kind 0), Edge (kind 1), Corner (kind 2) - Dodecahedron Eksak
+    // ------------------------------------------------------------------
+    private fun dodecaNormals(): Array<FloatArray> {
+        val s = 2f / sqrt(5f)
+        val c = 1f / sqrt(5f)
+        val normals = Array(12) { floatArrayOf(0f, 0f, 0f) }
+        normals[0] = floatArrayOf(0f, 1f, 0f)
+        for (j in 0 until 5) {
+            val th = (72.0 * j) * PI / 180.0
+            normals[1 + j] = floatArrayOf(s * sin(th).toFloat(), c, s * cos(th).toFloat())
+        }
+        normals[6] = floatArrayOf(0f, -1f, 0f)
+        for (j in 0 until 5) {
+            val th = (36.0 + 72.0 * j) * PI / 180.0
+            normals[7 + j] = floatArrayOf(s * sin(th).toFloat(), -c, s * cos(th).toFloat())
+        }
+        return normals
+    }
+
+    private fun buildMegaminxPiece(acc: Acc, kind: Int) {
+        val normals = dodecaNormals()
+        val c = 1f / sqrt(5f)
+        val cutD = 0.68f
+        val planes = ArrayList<HalfSpace>()
+        // 12 bidang luar dodecahedron berjari-jari dalam 1.0
+        for (f in 0 until 12) planes.add(HalfSpace(normals[f], 1f))
+
+        when (kind) {
+            0 -> {
+                // Center 0 (+Y): berada di sisi dalam potongan 5 sisi tetangga (1..5), serta atas bidang potong 0
+                planes.add(HalfSpace(vMul(normals[0], -1f), -cutD))
+                for (j in 1..5) planes.add(HalfSpace(normals[j], cutD))
+                val homePos = normals[0]
+                val stickers = listOf(normals[0])
+                buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.036f, 0f, 1)
+            }
+            1 -> {
+                // Edge (0, 1): berada di atas bidang potong 0 dan 1, serta di dalam tetangga lainnya
+                planes.add(HalfSpace(vMul(normals[0], -1f), -cutD))
+                planes.add(HalfSpace(vMul(normals[1], -1f), -cutD))
+                for (f in 2 until 12) planes.add(HalfSpace(normals[f], cutD))
+                val homePos = vMul(vAdd(normals[0], normals[1]), 1f / (1f + c))
+                val stickers = listOf(normals[0], normals[1])
+                buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.034f, 0f, 1)
+            }
+            else -> {
+                // Corner (0, 1, 2): berada di atas bidang potong 0, 1, 2, serta di dalam 9 sisi sisanya
+                planes.add(HalfSpace(vMul(normals[0], -1f), -cutD))
+                planes.add(HalfSpace(vMul(normals[1], -1f), -cutD))
+                planes.add(HalfSpace(vMul(normals[2], -1f), -cutD))
+                for (f in 3 until 12) planes.add(HalfSpace(normals[f], cutD))
+                val homePos = vMul(vAdd(vAdd(normals[0], normals[1]), normals[2]), 1f / (1f + 2f * c))
+                val stickers = listOf(normals[0], normals[1], normals[2])
+                buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.032f, 0f, 1)
+            }
+        }
     }
 
     // ------------------------------------------------------------------

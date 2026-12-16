@@ -1,41 +1,18 @@
 package com.rubikstudio.pbr.engine
 
 import com.rubikstudio.pbr.core.*
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/*
- * ======================= KONVENSI ENGINE (AKUN 2, V2) =======================
- * Sumbu dunia: +X kanan, +Y atas, +Z menghadap penonton (Front).
- * Indeks sisi / warna kubus: 0:+X(R) 1:-X(L) 2:+Y(U) 3:-Y(D) 4:+Z(F) 5:-Z(B).
- * faceColors CubieRenderData (kubik) = urutan lokal [+X,-X,+Y,-Y,+Z,-Z]; sisi tanpa stiker = CORE_DARK.
- * Notasi: "R" = putar searah jarum jam bila dilihat dari luar sisi R. "'" = berlawanan, "2" = 180.
- *   Awalan angka = lapisan ke-k dari sisi itu ("2R" = lapisan kedua dari R),
- *   "Rw" = 2 lapisan luar, "3Rw" = 3 lapisan luar, M mengikuti L, E mengikuti D, S mengikuti F.
- * animAngleRad pada buildRenderList = sudut putar fisik (kaidah tangan kanan) terhadap
- *   normal keluar sisi gerakan; nilai akhirnya = totalAngleRad(move) = -k * (pi/2).
- * MoveCommand.axis (V2) = normal keluar sisi gerakan (L = -X, D = -Y, B = -Z, M = -X, E = -Y, S = +Z).
- *
- * Ukuran: satu lapisan = 1 satuan dunia (kubus NxN selebar N). Radius pembatas (pusat ke sudut terjauh):
- *   2x2=1.73  3x3=2.60  4x4=3.46  5x5=4.33  6x6=5.20 (Mirror/Windmill/Sphere = 2.60, total ketebalan tetap 3).
- *
- * Celah antar-keping (V2): tiap keping digambar lebih kecil sebesar gap(N) (satuan dunia, per sumbu lokal):
- *   N=2:0.042  N=3:0.038  N=4:0.034  N=5:0.030  N=6:0.026 (Windmill x1.2). Logika solve memakai ukuran logis (tanpa celah).
- * ========================================================================
- */
-
 /** Fungsi tambahan engine yang dipakai PuzzleController (diimplementasikan kedua engine). */
 interface EngineExtras {
-    /** Himpunan gerakan yang dipakai untuk mengacak (generator lengkap). */
     fun scrambleMoves(): List<MoveCommand>
-    /** Mengubah label menjadi MoveCommand bila valid untuk puzzle ini, selain itu null. */
     fun moveFromLabel(label: String): MoveCommand?
-    /** Sudut fisik total (rad) putaran gerakan ini, bertanda, terhadap normal keluar sumbu. */
     fun totalAngleRad(move: MoveCommand): Float
-    /** Jumlah putaran dasar gerakan (1 atau 2) untuk menentukan durasi animasi. */
     fun turnsOf(move: MoveCommand): Int
 }
 
@@ -75,7 +52,6 @@ internal data class F3(val x: Float, val y: Float, val z: Float) {
 }
 
 internal data class Q4(val x: Float, val y: Float, val z: Float, val w: Float) {
-    /** Hasil kali Hamilton: (this * o) berarti terapkan o dulu, lalu this. */
     operator fun times(o: Q4): Q4 = Q4(
         w * o.x + x * o.w + y * o.z - z * o.y,
         w * o.y - x * o.z + y * o.w + z * o.x,
@@ -106,7 +82,6 @@ internal data class Q4(val x: Float, val y: Float, val z: Float, val w: Float) {
             return Q4(a.x * s, a.y * s, a.z * s, cos(h))
         }
 
-        /** Rotasi terpendek yang memetakan vektor satuan a ke vektor satuan b. */
         fun fromTo(a: F3, b: F3): Q4 {
             val d = a.dot(b)
             if (d > 0.999999f) return IDENTITY
@@ -120,7 +95,6 @@ internal data class Q4(val x: Float, val y: Float, val z: Float, val w: Float) {
             return Q4(c.x, c.y, c.z, 1f + d).normalized()
         }
 
-        /** Matriks rotasi bilangan bulat 3x3 (baris-utama, vektor kolom) menjadi kuaternion. */
         fun fromMatrix(m: IntArray): Q4 {
             val m00 = m[0].toFloat(); val m01 = m[1].toFloat(); val m02 = m[2].toFloat()
             val m10 = m[3].toFloat(); val m11 = m[4].toFloat(); val m12 = m[5].toFloat()
@@ -143,23 +117,19 @@ internal data class Q4(val x: Float, val y: Float, val z: Float, val w: Float) {
     }
 }
 
-/** Warna ARGB persis sama dengan [FaceColor] agar konversi balik di [CoreBridge] tepat (bukan perkiraan terdekat). */
 internal object Palette {
     val BODY: Int = FaceColor.CORE_DARK.argb
     val SILVER: Int = FaceColor.SILVER.argb
-    /** Urutan [+X, -X, +Y, -Y, +Z, -Z] = merah, oranye, putih, kuning, hijau, biru. */
     val CUBE: IntArray = IntArray(6) { FaceColor.STANDARD_CUBE[it].argb }
 }
 
 internal object MoveLabels {
-    /** Label gerakan kebalikan. "R" <-> "R'", sedangkan "R2" kebalikannya dirinya sendiri. */
     fun invertLabel(label: String): String = when {
         label.endsWith("2") -> label
         label.endsWith("'") -> label.dropLast(1)
         else -> label + "'"
     }
 
-    /** Kunci keluarga gerakan (tanpa akhiran ' atau 2), dipakai untuk menghindari gerakan berulang saat mengacak. */
     fun familyKey(label: String): String {
         var s = label.removeSuffix("'")
         if (s.length > 1 && s.endsWith("2")) s = s.dropLast(1)
@@ -167,24 +137,11 @@ internal object MoveLabels {
     }
 }
 
-/**
- * ============================ TITIK ADAPTASI KONTRAK AKUN 1 ============================
- * Semua ketergantungan pada tipe core ada di sini (kompatibel dengan PuzzleModels.kt V2):
- *   Vec3(x, y, z) Float, Quat(x, y, z, w) Float, MoveCommand(label, axis, layerPredicateId, sliceIndex, angleRad, isWide),
- *   CubieRenderData(id, meshKey, position, orientation, scale, faceColors: List<FaceColor>, isActiveSlice),
- *   PuzzleStateSnapshot(puzzleType, finish, cubies, activeTurn, moveCount, isSolved, elapsedMillis, isInspecting,
- *       inspectionRemainingSec, canUndo, canRedo, lastMoveLabel).
- * =======================================================================================
- */
 internal object CoreBridge {
     fun toF3(v: Vec3): F3 = F3(v.x, v.y, v.z)
     private fun vec(v: F3): Vec3 = Vec3(v.x, v.y, v.z)
     private fun quat(q: Q4): Quat = Quat(q.x, q.y, q.z, q.w)
 
-    /**
-     * Membuat MoveCommand dari label. Engine mengirim [axis] (normal keluar sisi gerakan) dan [wide] yang
-     * tepat; tanpa keduanya dipakai tebakan dari label (awalan angka diabaikan, L/D/B/M/E bersumbu negatif).
-     */
     fun move(label: String, axis: F3? = null, wide: Boolean? = null): MoveCommand {
         var s = label.trim()
         var turns = 1
@@ -301,7 +258,6 @@ internal object CoreBridge {
 
 private val ID3: IntArray = intArrayOf(1, 0, 0, 0, 1, 0, 0, 0, 1)
 
-/** Rotasi +90 derajat (tangan kanan) terhadap sumbu +X, +Y, +Z. */
 private val QUARTER: Array<IntArray> = arrayOf(
     intArrayOf(1, 0, 0, 0, 0, -1, 0, 1, 0),
     intArrayOf(0, 0, 1, 0, 1, 0, -1, 0, 0),
@@ -340,14 +296,13 @@ private val POS_LETTER = charArrayOf('R', 'U', 'F')
 private val NEG_LETTER = charArrayOf('L', 'D', 'B')
 
 /**
- * Ketebalan 3 lapisan Mirror Blocks per sumbu (X, Y, Z). Tiap sumbu berjumlah tepat 3.00 sehingga kubus
- * yang selesai kembali rata (3 x 3 x 3). Ke-9 nilai berbeda, jadi 26 keping Mirror semuanya berukuran unik
- * dan hanya satu konfigurasi (posisi asal + orientasi identitas) yang menutup kubus dengan rata.
+ * Ketebalan 3 lapisan Mirror Blocks per sumbu (X, Y, Z) dengan kontras dramatis namun tetap
+ * berjumlah tepat 3.00 pada tiap sumbu sehingga kubus yang selesai kembali rata sempurna (3 x 3 x 3).
  */
 private val MIRROR_THICKNESS: Array<FloatArray> = arrayOf(
-    floatArrayOf(0.54f, 0.96f, 1.50f),
-    floatArrayOf(0.60f, 0.98f, 1.42f),
-    floatArrayOf(0.50f, 1.02f, 1.48f)
+    floatArrayOf(0.44f, 0.96f, 1.60f),
+    floatArrayOf(0.50f, 0.98f, 1.52f),
+    floatArrayOf(0.42f, 1.00f, 1.58f)
 )
 
 // ================================= ENGINE KUBIK =================================
@@ -364,25 +319,22 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
     }
 
     private val isMirror: Boolean = puzzleType == PuzzleType.MIRROR_3X3
+    private val isWindmill: Boolean = puzzleType == PuzzleType.WINDMILL_3X3
+    private val isSphere: Boolean = puzzleType == PuzzleType.SPHERE_3X3
 
-    private val meshKey: String = when (puzzleType) {
-        PuzzleType.WINDMILL_3X3 -> "WINDMILL_WEDGE"
-        PuzzleType.SPHERE_3X3 -> "SPHERE_PATCH"
-        else -> "CUBE_BEVEL"
-    }
-
-    /** Celah antar-keping (satuan dunia). Makin besar N makin tipis agar lapisan tipis tetap tegas. */
     private val gap: Float = run {
         val base = max(0.026f, 0.050f - 0.004f * n)
-        if (puzzleType == PuzzleType.WINDMILL_3X3) base * 1.2f else base
+        when {
+            isWindmill -> base * 1.15f
+            isSphere -> 0.024f
+            else -> base
+        }
     }
 
-    /** Ketebalan tiap lapisan per sumbu. Kubus biasa = 1; Mirror = spesifikasi V2 (total 3 per sumbu). */
     private val thick: Array<FloatArray> = Array(3) { axis ->
         if (isMirror) MIRROR_THICKNESS[axis].copyOf() else FloatArray(n) { 1f }
     }
 
-    /** Pusat slot: c_i = -total/2 + sum_(k<i) t_k + t_i/2 (ditumpuk dari akumulasi ketebalan). */
     private val centers: Array<FloatArray> = Array(3) { axis ->
         val t = thick[axis]
         var total = 0f
@@ -399,11 +351,11 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
         val id: Int,
         val hx: Int, val hy: Int, val hz: Int,
         val stickers: IntArray,
-        /** Ukuran logis (dipakai logika solve). */
         val scale: F3,
-        /** Ukuran gambar (ukuran logis dikurangi celah). */
         val renderScale: F3,
-        val colors: IntArray
+        val colors: IntArray,
+        val cubieMeshKey: String,
+        val baseRot: Q4
     ) {
         var ix: Int = hx
         var iy: Int = hy
@@ -423,10 +375,44 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
 
     private val cubies: List<Cubie> = buildCubies()
 
+    private fun resolveCubieGeometry(hx: Int, hy: Int, hz: Int): Pair<String, Q4> {
+        if (isSphere) {
+            return Pair("SPHERE_PATCH_${hx}_${hy}_${hz}", Q4.IDENTITY)
+        }
+        if (isWindmill) {
+            val dx = hx - 1
+            val dz = hz - 1
+            val nonZeroXZ = (if (dx != 0) 1 else 0) + (if (dz != 0) 1 else 0)
+            return when (nonZeroXZ) {
+                2 -> {
+                    // Sudut (4 sudut per lapisan): rotasi Y agar sudut (-X, +Z) menghadap sudut sebenarnya
+                    val yaw = when {
+                        dx < 0 && dz > 0 -> 0f
+                        dx > 0 && dz > 0 -> (PI * 0.5).toFloat()
+                        dx > 0 && dz < 0 -> PI.toFloat()
+                        else -> (-PI * 0.5).toFloat()
+                    }
+                    Pair("WINDMILL_CORNER", Q4.fromAxisAngle(F3.Y, yaw))
+                }
+                1 -> {
+                    // Tepi (4 tepi per lapisan): rotasi Y agar sisi +Z menghadap arah tepi
+                    val yaw = when {
+                        dz > 0 -> 0f
+                        dx > 0 -> (PI * 0.5).toFloat()
+                        dz < 0 -> PI.toFloat()
+                        else -> (-PI * 0.5).toFloat()
+                    }
+                    Pair("WINDMILL_EDGE", Q4.fromAxisAngle(F3.Y, yaw))
+                }
+                else -> Pair("WINDMILL_CENTER", Q4.IDENTITY)
+            }
+        }
+        return Pair("CUBE_BEVEL", Q4.IDENTITY)
+    }
+
     private fun buildCubies(): List<Cubie> {
         val list = ArrayList<Cubie>()
         for (hx in 0 until n) for (hy in 0 until n) for (hz in 0 until n) {
-            // Cubie interior tersembunyi (N >= 3) dilewati demi performa.
             if (n >= 3 && hx in 1..(n - 2) && hy in 1..(n - 2) && hz in 1..(n - 2)) continue
             val st = intArrayOf(-1, -1, -1, -1, -1, -1)
             if (hx == n - 1) st[0] = 0
@@ -435,7 +421,6 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
             if (hy == 0) st[3] = 3
             if (hz == n - 1) st[4] = 4
             if (hz == 0) st[5] = 5
-            // Mirror: seluruh sisi luar satu warna metalik (SILVER), sisi dalam CORE_DARK.
             val colors = IntArray(6) { f ->
                 if (st[f] < 0) Palette.BODY else if (isMirror) Palette.SILVER else Palette.CUBE[st[f]]
             }
@@ -445,7 +430,8 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
                 max(0.05f, scale.y - gap),
                 max(0.05f, scale.z - gap)
             )
-            list.add(Cubie(list.size, hx, hy, hz, st, scale, renderScale, colors))
+            val (key, baseRot) = resolveCubieGeometry(hx, hy, hz)
+            list.add(Cubie(list.size, hx, hy, hz, st, scale, renderScale, colors, key, baseRot))
         }
         return list
     }
@@ -523,7 +509,6 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
         return CubicMove(raw.trim(), ax, sg, from, to, k, wide)
     }
 
-    /** MoveCommand dengan sumbu keluar & flag wide yang akurat. */
     private fun cmd(mv: CubicMove): MoveCommand =
         CoreBridge.move(mv.label, F3.axisVec(mv.axis, mv.sign), mv.wide)
 
@@ -539,10 +524,8 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
 
     private fun slotPosition(c: Cubie): F3 = F3(centers[0][c.ix], centers[1][c.iy], centers[2][c.iz])
 
-    /** Jumlah putaran +90 (tangan kanan) terhadap sumbu +axis yang setara dengan gerakan ini (0..3). */
     private fun stepsOf(mv: CubicMove): Int = (((-mv.sign * mv.quarter) % 4) + 4) % 4
 
-    /** Indeks slot baru [ix, iy, iz] setelah cubie [c] diputar oleh matriks [r]. */
     private fun rotatedSlot(c: Cubie, r: IntArray): IntArray {
         val dx = 2 * c.ix - (n - 1)
         val dy = 2 * c.iy - (n - 1)
@@ -606,36 +589,34 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
         val outAxis = if (mv != null) F3.axisVec(mv.axis, mv.sign) else F3.Y
         val q = if (mv != null) Q4.fromAxisAngle(outAxis, animAngleRad) else null
         val totalAngle = if (mv != null) -mv.quarter.toFloat() * (Math.PI.toFloat() * 0.5f) else 0f
-        val frac = if (abs(totalAngle) > 1e-6f) animAngleRad / totalAngle else 1f
+        val frac = if (abs(totalAngle) > 1e-6f) (animAngleRad / totalAngle).coerceIn(0f, 1.15f) else 1f
         val endMat = if (mv != null) axisMatrix(mv.axis, stepsOf(mv)) else ID3
         val out = ArrayList<CubieRenderData>(cubies.size)
         for (c in cubies) {
             var pos = slotPosition(c)
-            var rot = Q4.fromMatrix(c.rot)
+            var rot = (Q4.fromMatrix(c.rot) * c.baseRot).normalized()
             var active = false
             if (mv != null && q != null && inLayer(c, mv)) {
                 val start = pos
                 pos = q.rotate(start)
                 if (isMirror) {
-                    // Slot Mirror tak simetris: pusat slot setelah putaran 90 tidak sama dengan titik hasil
-                    // rotasi geometris. Selisihnya dicampurkan linear (0 -> 1) supaya keping mendarat tepat di
-                    // slot barunya tanpa lompatan saat animasi selesai.
                     val ns = rotatedSlot(c, endMat)
                     val endSlot = F3(centers[0][ns[0]], centers[1][ns[1]], centers[2][ns[2]])
                     val endGeom = Q4.fromAxisAngle(outAxis, totalAngle).rotate(start)
-                    pos = pos + (endSlot - endGeom) * frac
+                    // Sedikit radial lift di tengah putaran agar keping Mirror tebal bersih melewati tetangga
+                    val lift = sin(PI.toFloat() * frac.coerceIn(0f, 1f)) * 0.04f
+                    pos = pos + (endSlot - endGeom) * frac + outAxis * (lift * mv.sign.toFloat())
                 }
                 rot = (q * rot).normalized()
                 active = true
             }
-            out.add(CoreBridge.render(c.id, meshKey, pos, rot, c.renderScale, c.colors, active))
+            out.add(CoreBridge.render(c.id, c.cubieMeshKey, pos, rot, c.renderScale, c.colors, active))
         }
         return out
     }
 
     override fun checkSolved(): Boolean {
         if (isMirror) {
-            // Mirror: selesai bila setiap cubie mengisi slotnya dengan dimensi pas (kembali menjadi kubus sempurna).
             for (c in cubies) {
                 val r = c.rot
                 for (a in 0..2) {
@@ -648,7 +629,6 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
             }
             return true
         }
-        // Kubus biasa: tiap sisi luar dunia harus seragam, terlepas dari orientasi total kubus.
         val faceColor = IntArray(6) { -1 }
         for (c in cubies) {
             for (f in 0..5) {
@@ -685,19 +665,15 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
 
     private fun suffixOf(k: Int): String = when (k) { 1 -> ""; -1 -> "'"; else -> "2" }
 
-    /**
-     * Membuat label gerakan untuk lapisan pada kedalaman [depth] dari sisi positif sumbu [axis].
-     * [kPos] = putaran seperempat searah jarum jam bila dilihat dari sisi positif (+1, -1, atau 2).
-     */
     private fun labelFor(axis: Int, depth: Int, kPos: Int): String {
         val fromNeg = n - 1 - depth
         if (depth == 0) return "${POS_LETTER[axis]}${suffixOf(kPos)}"
         if (fromNeg == 0) return "${NEG_LETTER[axis]}${suffixOf(-kPos)}"
         if (n % 2 == 1 && depth == (n - 1) / 2) {
             return when (axis) {
-                0 -> "M${suffixOf(-kPos)}"   // M mengikuti arah L
-                1 -> "E${suffixOf(-kPos)}"   // E mengikuti arah D
-                else -> "S${suffixOf(kPos)}" // S mengikuti arah F
+                0 -> "M${suffixOf(-kPos)}"
+                1 -> "E${suffixOf(-kPos)}"
+                else -> "S${suffixOf(kPos)}"
             }
         }
         return if (depth <= fromNeg) {
@@ -713,14 +689,12 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
         val sw = CoreBridge.toF3(worldSwipeDir)
         if (nrm.length() < 1e-6f) return null
 
-        // Sumbu & arah normal sisi yang disentuh.
         val na = dominantAxis(nrm)
         val nSign = if (nrm.comp(na) >= 0f) 1 else -1
         val coord = coordOf(c, na)
         if (nSign > 0 && coord != n - 1) return null
         if (nSign < 0 && coord != 0) return null
 
-        // Proyeksikan swipe ke bidang sisi, lalu pilih salah satu dari dua sumbu ortogonal.
         val nUnit = F3.axisVec(na, nSign)
         val tang = sw - nUnit * sw.dot(nUnit)
         var bestAxis = -1
@@ -737,13 +711,11 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
         }
         if (bestAxis < 0 || bestAbs < 1e-4f) return null
 
-        // Sumbu putar r = normal x arah swipe (titik yang disentuh bergerak searah swipe).
         val dVec = F3.axisVec(bestAxis, bestSign)
         val r = nUnit.cross(dVec)
         val rAxis = dominantAxis(r)
         val rSign = if (r.comp(rAxis) > 0f) 1 else -1
 
-        // Putaran +90 (tangan kanan) terhadap +sumbu = berlawanan arah jarum jam dari sisi positif => kPos = -1.
         val kPos = -rSign
         val depthFromPos = n - 1 - coordOf(c, rAxis)
         return cmdOf(labelFor(rAxis, depthFromPos, kPos))

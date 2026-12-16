@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Bayangan lembut di bawah kubus -->
+    <path
+        android:pathData="M30,83 C42,88 66,88 78,83 C70,86 38,86 30,83 Z"
+        android:fillColor="#55000000" />
+
+    <!-- Siluet dasar kubus ber-bevel halus -->
+    <path
+        android:pathData="M54,24 L79.5,38.7 L79.5,68.3 L54,83 L28.5,68.3 L28.5,38.7 Z"
+        android:fillColor="#FF141312"
+        android:strokeColor="#FF2E2A27"
+        android:strokeWidth="1.4"
+        android:strokeLineJoin="round" />
+
+    <!-- ================= SISI ATAS (Warm Ivory & Honey Amber) ================= -->
+    <!-- Atas - belakang (54, 26.2) -->
+    <path
+        android:pathData="M54,26.6 L61.4,30.9 L54,35.2 L46.6,30.9 Z"
+        android:fillColor="#FFF7F1E5" />
+    <!-- Atas - tengah kiri -->
+    <path
+        android:pathData="M45.4,31.6 L52.8,35.9 L45.4,40.2 L38.0,35.9 Z"
+        android:fillColor="#FFF3EAD8" />
+    <!-- Atas - tengah kanan (aksen amber hangat) -->
+    <path
+        android:pathData="M62.6,31.6 L70.0,35.9 L62.6,40.2 L55.2,35.9 Z"
+        android:fillColor="#FFF6BD60" />
+    <!-- Atas - sudut kiri -->
+    <path
+        android:pathData="M36.8,36.6 L44.2,40.9 L36.8,45.2 L29.8,41.1 Z"
+        android:fillColor="#FFEDE0C9" />
+    <!-- Atas - pusat -->
+    <path
+        android:pathData="M54,36.6 L61.4,40.9 L54,45.2 L46.6,40.9 Z"
+        android:fillColor="#FFF7F1E5" />
+    <!-- Atas - sudut kanan -->
+    <path
+        android:pathData="M71.2,36.6 L78.2,41.1 L71.2,45.2 L63.8,40.9 Z"
+        android:fillColor="#FFF3EAD8" />
+    <!-- Atas - depan kiri -->
+    <path
+        android:pathData="M45.4,41.6 L52.8,45.9 L45.4,50.2 L38.0,45.9 Z"
+        android:fillColor="#FFF6BD60" />
+    <!-- Atas - depan kanan -->
+    <path
+        android:pathData="M62.6,41.6 L70.0,45.9 L62.6,50.2 L55.2,45.9 Z"
+        android:fillColor="#FFF7F1E5" />
+    <!-- Atas - sudut depan -->
+    <path
+        android:pathData="M54,46.6 L61.4,50.9 L54,55.0 L46.6,50.9 Z"
+        android:fillColor="#FFEDE0C9" />
+
+    <!-- ================= SISI KIRI (Warm Terracotta & Apricot) ================= -->
+    <!-- Baris 1 -->
+    <path
+        android:pathData="M29.8,42.5 L36.8,46.6 L36.8,54.8 L29.8,50.7 Z"
+        android:fillColor="#FFE07A5F" />
+    <path
+        android:pathData="M38.0,47.3 L45.2,51.5 L45.2,59.7 L38.0,55.5 Z"
+        android:fillColor="#FFE58C73" />
+    <path
+        android:pathData="M46.4,52.2 L53.2,56.1 L53.2,64.3 L46.4,60.4 Z"
+        android:fillColor="#FFF2A65A" />
+    <!-- Baris 2 -->
+    <path
+        android:pathData="M29.8,52.1 L36.8,56.2 L36.8,64.2 L29.8,60.1 Z"
+        android:fillColor="#FFD46A4E" />
+    <path
+        android:pathData="M38.0,56.9 L45.2,61.1 L45.2,69.1 L38.0,64.9 Z"
+        android:fillColor="#FFE07A5F" />
+    <path
+        android:pathData="M46.4,61.8 L53.2,65.7 L53.2,73.7 L46.4,69.8 Z"
+        android:fillColor="#FFE58C73" />
+    <!-- Baris 3 -->
+    <path
+        android:pathData="M29.8,61.5 L36.8,65.6 L36.8,73.0 L29.8,68.9 Z"
+        android:fillColor="#FFC75D42" />
+    <path
+        android:pathData="M38.0,66.3 L45.2,70.5 L45.2,77.9 L38.0,73.7 Z"
+        android:fillColor="#FFD46A4E" />
+    <path
+        android:pathData="M46.4,71.2 L53.2,75.1 L53.2,82.0 L46.4,78.1 Z"
+        android:fillColor="#FFE07A5F" />
+
+    <!-- ================= SISI KANAN (Warm Sage & Slate Teal) ================= -->
+    <!-- Baris 1 -->
+    <path
+        android:pathData="M54.8,56.1 L61.6,52.2 L61.6,60.4 L54.8,64.3 Z"
+        android:fillColor="#FF81B29A" />
+    <path
+        android:pathData="M62.8,51.5 L70.0,47.3 L70.0,55.5 L62.8,59.7 Z"
+        android:fillColor="#FF92C1AA" />
+    <path
+        android:pathData="M71.2,46.6 L78.2,42.5 L78.2,50.7 L71.2,54.8 Z"
+        android:fillColor="#FF6D9DC5" />
+    <!-- Baris 2 -->
+    <path
+        android:pathData="M54.8,65.7 L61.6,61.8 L61.6,69.8 L54.8,73.7 Z"
+        android:fillColor="#FF71A38B" />
+    <path
+        android:pathData="M62.8,61.1 L70.0,56.9 L70.0,64.9 L62.8,69.1 Z"
+        android:fillColor="#FF81B29A" />
+    <path
+        android:pathData="M71.2,56.2 L78.2,52.1 L78.2,60.1 L71.2,64.2 Z"
+        android:fillColor="#FF71A38B" />
+    <!-- Baris 3 -->
+    <path
+        android:pathData="M54.8,75.1 L61.6,71.2 L61.6,78.1 L54.8,82.0 Z"
+        android:fillColor="#FF5F9179" />
+    <path
+        android:pathData="M62.8,70.5 L70.0,66.3 L70.0,73.7 L62.8,77.9 Z"
+        android:fillColor="#FF6D9DC5" />
+    <path
+        android:pathData="M71.2,65.6 L78.2,61.5 L78.2,68.9 L71.2,73.0 Z"
+        android:fillColor="#FF5F9179" />
+
+    <!-- Kilau tepi bevel halus (studio rim highlight) -->
+    <path
+        android:pathData="M29.4,40.4 L54,26.2 L78.6,40.4"
+        android:fillColor="#00000000"
+        android:strokeColor="#66FFFBF2"
+        android:strokeWidth="0.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M54,55.5 L54,82.2"
+        android:fillColor="#00000000"
+        android:strokeColor="#44FFFBF2"
+        android:strokeWidth="0.8"
+        android:strokeLineCap="round" />
+</vector>

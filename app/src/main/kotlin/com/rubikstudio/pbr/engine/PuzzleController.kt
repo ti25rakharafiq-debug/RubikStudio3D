@@ -163,6 +163,12 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
 
     fun getAvailableMoves(): List<MoveCommand> = engine.getAvailableMoves()
 
+    /** Kebalikan gerakan dibangun oleh engine puzzle aktif agar sumbu putar & flag wide-nya tepat. */
+    private fun inverseOf(move: MoveCommand): MoveCommand {
+        val label = MoveLabels.invertLabel(CoreBridge.labelOf(move))
+        return extras.moveFromLabel(label) ?: CoreBridge.move(label)
+    }
+
     /**
      * Menangani swipe di permukaan. Mengembalikan true bila gerakan berhasil diantre.
      * Swipe diabaikan (false) bila antrean sudah menumpuk agar gerakan tetap sesuai tampilan.
@@ -179,13 +185,26 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
 
     // ------------------------------ Acak / undo / redo / petunjuk ------------------------------
 
-    fun scramble(steps: Int = 25) {
+    /** Jumlah langkah acak yang memadai untuk tiap puzzle (dipakai saat steps <= 0). */
+    fun recommendedScrambleSteps(type: PuzzleType = currentPuzzleType): Int = when (type) {
+        PuzzleType.CUBE_2X2 -> 14
+        PuzzleType.CUBE_3X3, PuzzleType.MIRROR_3X3, PuzzleType.WINDMILL_3X3, PuzzleType.SPHERE_3X3 -> 25
+        PuzzleType.CUBE_4X4 -> 40
+        PuzzleType.CUBE_5X5 -> 50
+        PuzzleType.CUBE_6X6 -> 60
+        PuzzleType.PYRAMINX, PuzzleType.SKEWB -> 18
+        PuzzleType.MASTERMORPHIX -> 20
+        PuzzleType.MEGAMINX -> 50
+    }
+
+    /** [steps] <= 0 (bawaan) = jumlah otomatis sesuai puzzle; nilai positif dipakai apa adanya (1..200). */
+    fun scramble(steps: Int = 0) {
         if (activeMove != null) finishActive()
         moveQueue.clear()
         queueKinds.clear()
         val pool = extras.scrambleMoves()
         if (pool.isEmpty()) return
-        val count = steps.coerceIn(1, 200)
+        val count = (if (steps <= 0) recommendedScrambleSteps() else steps).coerceIn(1, 200)
         var prevKey: String? = null
         for (i in 0 until count) {
             var pick = pool[Random.nextInt(pool.size)]
@@ -212,8 +231,7 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
         if (undoStack.isEmpty()) return
         val original = undoStack.removeLast()
         redoStack.addLast(original)
-        val inv = CoreBridge.move(MoveLabels.invertLabel(CoreBridge.labelOf(original)))
-        enqueueInternal(inv, KIND_UNDO)
+        enqueueInternal(inverseOf(original), KIND_UNDO)
     }
 
     fun redo() {
@@ -232,8 +250,7 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
         if (activeMove != null || moveQueue.isNotEmpty()) return
         if (history.isEmpty()) return
         val last = history.last()
-        val inv = CoreBridge.move(MoveLabels.invertLabel(CoreBridge.labelOf(last)))
-        enqueueInternal(inv, KIND_HINT)
+        enqueueInternal(inverseOf(last), KIND_HINT)
     }
 
     // ------------------------------ Loop pembaruan ------------------------------

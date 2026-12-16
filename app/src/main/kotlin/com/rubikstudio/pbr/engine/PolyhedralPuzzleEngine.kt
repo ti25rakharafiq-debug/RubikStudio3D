@@ -8,7 +8,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /*
- * ===================== ENGINE POLIHEDRAL (AKUN 2) =====================
+ * ===================== ENGINE POLIHEDRAL (AKUN 2, V2) =====================
  * Pyraminx, Mastermorphix, Skewb, Megaminx. Semua gerakan = rotasi seluruh piece yang
  * dot(posisi, sumbu) > ambang, sebesar -k * (2*pi/n) terhadap sumbu keluar (k=+1 searah jarum jam
  * dari luar, k=-1 untuk "'"). Posisi di-snap ke slot terdekat (rotasi simetri => slot memetakan slot).
@@ -16,16 +16,26 @@ import kotlin.math.sqrt
  * Output render:
  *   position   = currentPos * displayScale
  *   orientation= currentRot (rotasi dunia lengkap, sudah memuat homeRot)
- *   scale      = (displayScale * kindSize) seragam. kindSize membedakan jenis piece pada meshKey yang sama
+ *   scale      = (displayScale * kindSize * fill) seragam. kindSize membedakan jenis piece pada meshKey yang sama
  *                (Pyraminx: tip 0.6 / axial 0.95 / edge 0.8; Skewb: center 0.8 / corner 0.9;
- *                 Mastermorphix: corner 0.9 / edge 0.8 / center 0.7; Megaminx: center 0.85 / edge 0.9 / corner 1.0)
- *   faceColors = ARGB per stiker; jumlah elemen = jumlah stiker piece (1, 2, atau 3).
+ *                 Mastermorphix: corner 0.9 / edge 0.8 / center 0.7; Megaminx: center 0.85 / edge 0.9 / corner 1.0).
+ *                fill (0.96..0.97) menyisakan celah tipis antar-piece agar tidak berebut piksel (z-fighting).
+ *   faceColors = FaceColor persis per stiker; jumlah elemen = jumlah stiker piece (1, 2, atau 3).
  *   homeRot    = rotasi terpendek yang memetakan +Y ke arah homePos (piece di titik asal: identitas).
  *   Urutan stiker: urutan indeks sisi menaik (sisi tetrahedron i = sisi di seberang sumbu i, normal -u_i;
  *   Skewb: 0:+X 1:-X 2:+Y 3:-Y 4:+Z 5:-Z).
  * Nama gerakan:
  *   Pyraminx: U L R B (dua lapisan atas) dan u l r b (hanya tip). Mastermorphix & Skewb: U L R B.
  *   Megaminx: U F R BR BL L D DFR DRB DB DBL DLF.
+ *
+ * Audit geometri (satuan "unit" sebelum dikali displayScale):
+ *   Pyraminx / Mastermorphix: sumbu = 4 puncak tetrahedron (panjang 1). Bidang sisi pada jarak 1/3 dari pusat.
+ *     Bidang potong Pyraminx pada 1/9 (lapisan atas ke-2) dan 5/9 (tip); piece: tip 2/3, axial 0.40, edge 0.577.
+ *     Mastermorphix: potongan dalam melewati pusat; corner 0.75, edge 0.577, center 1/3.
+ *   Skewb: kubus +-1, sumbu diagonal ruang (empat), potongan melewati pusat => 4 corner + 3 center berputar.
+ *   Megaminx: dodecahedron berjari-jari dalam 1 (center 1, edge 1.176, corner 1.258); sisi memutar 11 piece.
+ * Radius pembatas hasil (pusat piece terjauh x displayScale): Pyraminx 1.27, Mastermorphix 1.43,
+ *   Skewb 2.60, Megaminx 1.57 (ditambah setengah ukuran piece).
  * =====================================================================
  */
 
@@ -42,6 +52,10 @@ private class Spec(
     val meshKey: String,
     val stepRad: Float,
     val displayScale: Float,
+    /** Jarak bidang sisi dari pusat (unit), dipakai memperkirakan titik sentuh stiker saat swipe. */
+    val faceDist: Float,
+    /** Pengali ukuran piece untuk celah antar-piece. */
+    val fill: Float,
     val faceNormals: Array<F3>,
     val palette: IntArray,
     val pieces: List<PieceDef>,
@@ -91,13 +105,15 @@ private fun buildPyraminx(): Spec {
     val names = arrayOf("U", "L", "R", "B")
     val moves = ArrayList<MoveDef>()
     for (i in 0..3) {
-        moves.add(MoveDef(names[i], u[i], 0.05f))              // dua lapisan atas (tip + axial + 3 edge)
-        moves.add(MoveDef(names[i].lowercase(), u[i], 0.53f))  // tip saja
+        // Bidang potong lapisan ke-2 pada 1/9: tip(.667) axial(.40) 3 edge(.333) di atas; sisanya <= -0.133.
+        moves.add(MoveDef(names[i], u[i], 0.10f))
+        // Bidang potong tip pada 5/9: hanya tip (.667) di atas; axial (.40) di bawah.
+        moves.add(MoveDef(names[i].lowercase(), u[i], 0.53f))
     }
     val palette = intArrayOf(
-        0xFF2E9E4F.toInt(), 0xFFD62828.toInt(), 0xFF1D6FD8.toInt(), 0xFFFFD60A.toInt()
+        FaceColor.GREEN.argb, FaceColor.RED.argb, FaceColor.BLUE.argb, FaceColor.YELLOW.argb
     )
-    return Spec("TETRA_PIECE", (2.0 * PI / 3.0).toFloat(), 1.9f, faceN, palette, pieces, moves)
+    return Spec("TETRA_PIECE", (2.0 * PI / 3.0).toFloat(), 1.9f, 1f / 3f, 0.96f, faceN, palette, pieces, moves)
 }
 
 private fun buildMastermorphix(): Spec {
@@ -120,11 +136,12 @@ private fun buildMastermorphix(): Spec {
     }
     val names = arrayOf("U", "L", "R", "B")
     val moves = ArrayList<MoveDef>()
-    for (i in 0..3) moves.add(MoveDef(names[i], u[i], 0.05f)) // potongan dalam: setengah puzzle berputar
+    // Potongan dalam melewati pusat: 7 piece (1 corner, 3 edge, 3 center) berputar; sisanya 7 diam.
+    for (i in 0..3) moves.add(MoveDef(names[i], u[i], 0.0f))
     val palette = intArrayOf(
-        0xFFFF3B6B.toInt(), 0xFF00C2A8.toInt(), 0xFF7C4DFF.toInt(), 0xFFFFB300.toInt()
+        FaceColor.PINK.argb, FaceColor.CYAN.argb, FaceColor.PURPLE.argb, FaceColor.LIME.argb
     )
-    return Spec("MORPHIX_PIECE", (2.0 * PI / 3.0).toFloat(), 1.9f, faceN, palette, pieces, moves)
+    return Spec("MORPHIX_PIECE", (2.0 * PI / 3.0).toFloat(), 1.9f, 1f / 3f, 0.96f, faceN, palette, pieces, moves)
 }
 
 private fun buildSkewb(): Spec {
@@ -144,13 +161,14 @@ private fun buildSkewb(): Spec {
         )
     }
     val k = 1f / sqrt(3f)
+    // Bidang potong melewati pusat (dot = 0): 4 corner + 3 center di sisi positif berputar.
     val moves = listOf(
-        MoveDef("U", F3(k, k, k), 0.1f),
-        MoveDef("L", F3(-k, -k, k), 0.1f),
-        MoveDef("R", F3(k, -k, -k), 0.1f),
-        MoveDef("B", F3(-k, k, -k), 0.1f)
+        MoveDef("U", F3(k, k, k), 0.0f),
+        MoveDef("L", F3(-k, -k, k), 0.0f),
+        MoveDef("R", F3(k, -k, -k), 0.0f),
+        MoveDef("B", F3(-k, k, -k), 0.0f)
     )
-    return Spec("SKEWB_PIECE", (2.0 * PI / 3.0).toFloat(), 1.5f, faceN, Palette.CUBE, pieces, moves)
+    return Spec("SKEWB_PIECE", (2.0 * PI / 3.0).toFloat(), 1.5f, 1f, 0.97f, faceN, Palette.CUBE, pieces, moves)
 }
 
 private fun buildMegaminx(): Spec {
@@ -173,26 +191,37 @@ private fun buildMegaminx(): Spec {
     val pieces = ArrayList<PieceDef>()
     // 12 center (jarak bidang sisi = 1)
     for (f in 0 until 12) pieces.add(PieceDef(normals[f], intArrayOf(f), arrayOf(normals[f]), 0.85f))
-    // 30 edge: titik pada dua bidang sisi bertetangga
+    // 30 edge: titik tengah rusuk pada dua bidang sisi bertetangga (jarak 1.176)
     for (a in 0 until 12) for (b in a + 1 until 12) {
         if (!adj(a, b)) continue
         val pos = (normals[a] + normals[b]) * (1f / (1f + c))
         pieces.add(PieceDef(pos, intArrayOf(a, b), arrayOf(normals[a], normals[b]), 0.9f))
     }
-    // 20 corner: tiga sisi yang saling bertetangga
+    // 20 corner: tiga sisi yang saling bertetangga (jarak 1.258)
     for (a in 0 until 12) for (b in a + 1 until 12) for (d in b + 1 until 12) {
         if (!adj(a, b) || !adj(a, d) || !adj(b, d)) continue
         val pos = (normals[a] + normals[b] + normals[d]) * (1f / (1f + 2f * c))
         pieces.add(PieceDef(pos, intArrayOf(a, b, d), arrayOf(normals[a], normals[b], normals[d]), 1.0f))
     }
+    // Putaran sisi: center+5 edge+5 corner (dot = 1.0). Piece terdekat berikutnya hanya dot <= 0.236.
     val moves = ArrayList<MoveDef>()
-    for (f in 0 until 12) moves.add(MoveDef(names[f], normals[f], 0.8f))
+    for (f in 0 until 12) moves.add(MoveDef(names[f], normals[f], 0.62f))
+    // Pasangan sisi berseberangan memakai pasangan warna: U/D, F/DB, R/DBL, BR/DLF, BL/DFR, L/DRB.
     val palette = intArrayOf(
-        0xFFFFFFFF.toInt(), 0xFF2E9E4F.toInt(), 0xFFD62828.toInt(), 0xFF9D4EDD.toInt(),
-        0xFF0077B6.toInt(), 0xFFF77F00.toInt(), 0xFFFFD60A.toInt(), 0xFF00B4D8.toInt(),
-        0xFFADB5BD.toInt(), 0xFF9BC53D.toInt(), 0xFFF28CB1.toInt(), 0xFF8D6E63.toInt()
+        FaceColor.WHITE.argb,   // 0  U
+        FaceColor.GREEN.argb,   // 1  F
+        FaceColor.RED.argb,     // 2  R
+        FaceColor.PURPLE.argb,  // 3  BR
+        FaceColor.CYAN.argb,    // 4  BL
+        FaceColor.PINK.argb,    // 5  L
+        FaceColor.YELLOW.argb,  // 6  D
+        FaceColor.MAROON.argb,  // 7  DFR
+        FaceColor.SILVER.argb,  // 8  DRB
+        FaceColor.BLUE.argb,    // 9  DB
+        FaceColor.ORANGE.argb,  // 10 DBL
+        FaceColor.LIME.argb     // 11 DLF
     )
-    return Spec("DODECA_PIECE", (2.0 * PI / 5.0).toFloat(), 1.25f, normals, palette, pieces, moves)
+    return Spec("DODECA_PIECE", (2.0 * PI / 5.0).toFloat(), 1.25f, 1f, 0.97f, normals, palette, pieces, moves)
 }
 
 // ================================= ENGINE POLIHEDRAL =================================
@@ -230,18 +259,11 @@ class PolyhedralPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine
         return m
     }
 
-    private fun snap(p: F3): F3 {
-        var best = slots[0]
-        var bd = Float.MAX_VALUE
-        for (s in slots) {
-            val d = p.distSq(s)
-            if (d < bd) {
-                bd = d
-                best = s
-            }
-        }
-        return best
-    }
+    /** MoveCommand dengan sumbu putar fisik yang akurat. */
+    private fun cmd(def: MoveDef, k: Int): MoveCommand =
+        CoreBridge.move(if (k < 0) def.label + "'" else def.label, def.axis, false)
+
+    private fun snap(p: F3): F3 = slots[nearestSlotIndex(p)]
 
     private fun nearestSlotIndex(p: F3): Int {
         var bi = 0
@@ -268,8 +290,8 @@ class PolyhedralPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine
     override fun getAvailableMoves(): List<MoveCommand> {
         val out = ArrayList<MoveCommand>()
         for (m in spec.moves) {
-            out.add(CoreBridge.move(m.label))
-            out.add(CoreBridge.move(m.label + "'"))
+            out.add(cmd(m, 1))
+            out.add(cmd(m, -1))
         }
         return out
     }
@@ -305,7 +327,7 @@ class PolyhedralPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine
                 rot = (q * rot).normalized()
                 active = true
             }
-            val sc = s * p.def.sizeFactor
+            val sc = s * p.def.sizeFactor * spec.fill
             out.add(CoreBridge.render(p.id, spec.meshKey, pos * s, rot, F3(sc, sc, sc), p.faceColors, active))
         }
         return out
@@ -338,31 +360,48 @@ class PolyhedralPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine
         return true
     }
 
+    /**
+     * Swipe -> gerakan. Titik sentuh diperkirakan sebagai proyeksi pusat piece ke bidang sisi yang disentuh,
+     * q = p + n * (faceDist - p.n). Untuk tiap gerakan kandidat (piece berada di himpunan putarnya) kecepatan
+     * titik sentuh saat rotasi positif (tangan kanan) = axis x q. Gerakan yang arah kecepatannya (pada bidang
+     * sisi) paling sejajar dengan swipe dipilih; searah => rotasi positif => "'", berlawanan => putaran dasar.
+     * Pada beberapa gerakan sesumbu (mis. u dan U) dipilih lapisan tersempit yang memuat piece.
+     */
     override fun resolveSwipeMove(cubieId: Int, faceNormal: Vec3, worldSwipeDir: Vec3): MoveCommand? {
         val p = pieces.getOrNull(cubieId) ?: return null
-        val nrm = CoreBridge.toF3(faceNormal)
-        val sw = CoreBridge.toF3(worldSwipeDir)
-        if (nrm.length() < 1e-6f) return null
-        // Kandidat sumbu putar: normal x arah swipe.
-        val r = nrm.normalized().cross(sw)
-        if (r.length() < 1e-5f) return null
-        val rh = r.normalized()
+        val n = CoreBridge.toF3(faceNormal)
+        if (n.length() < 1e-6f) return null
+        val nn = n.normalized()
+        val swRaw = CoreBridge.toF3(worldSwipeDir)
+        val swTan = swRaw - nn * swRaw.dot(nn)
+        if (swTan.length() < 1e-5f) return null
+        val s = swTan.normalized()
 
-        // Sumbu putar aktif yang memotong piece ini.
-        val cand = spec.moves.filter { p.currentPos.dot(it.axis) > it.minDot }
-        if (cand.isEmpty()) return null
-        var bestAlign = 0f
-        for (m in cand) {
-            val al = abs(rh.dot(m.axis))
-            if (al > bestAlign) bestAlign = al
+        val pos = p.currentPos
+        val q = pos + nn * (spec.faceDist - pos.dot(nn))
+
+        var best: MoveDef? = null
+        var bestAbs = 0f
+        var bestAl = 0f
+        for (m in spec.moves) {
+            if (pos.dot(m.axis) <= m.minDot) continue
+            val v = m.axis.cross(q)
+            val vt = v - nn * v.dot(nn)
+            val len = vt.length()
+            if (len < 1e-4f) continue
+            val al = vt.dot(s) / len
+            val a = abs(al)
+            val better = a > bestAbs + 1e-3f ||
+                (abs(a - bestAbs) <= 1e-3f && best != null && m.minDot > best.minDot)
+            if (better) {
+                best = m
+                bestAbs = a
+                bestAl = al
+            }
         }
-        if (bestAlign < 0.35f) return null
-        // Bila beberapa gerakan sejajar pada sumbu yang sama (mis. u dan U), pilih lapisan paling sempit.
-        val chosen = cand.filter { abs(rh.dot(it.axis)) >= bestAlign - 1e-3f }.maxByOrNull { it.minDot }
-            ?: return null
-        // r searah +sumbu => rotasi tangan kanan positif => berlawanan jarum jam dari luar => "'".
-        val ccw = rh.dot(chosen.axis) > 0f
-        return CoreBridge.move(if (ccw) chosen.label + "'" else chosen.label)
+        if (best == null || bestAbs < 0.30f) return null
+        // Rotasi positif (tangan kanan) menggerakkan titik searah swipe bila al > 0 => itu putaran berlawanan jarum jam => "'".
+        return cmd(best, if (bestAl > 0f) -1 else 1)
     }
 
     // ------------------------------ Serialisasi ------------------------------
@@ -401,7 +440,7 @@ class PolyhedralPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine
                 val si = nearestSlotIndex(pos)
                 if (pos.distSq(slots[si]) > 0.02f) return false
                 if (!used.add(si)) return false
-                np.add(pos)
+                np.add(slots[si])
                 nq.add(q.normalized())
             }
             for (k in pieces.indices) {
@@ -420,7 +459,7 @@ class PolyhedralPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine
 
     override fun moveFromLabel(label: String): MoveCommand? {
         val pm = parse(label) ?: return null
-        return CoreBridge.move(if (pm.k < 0) pm.def.label + "'" else pm.def.label)
+        return cmd(pm.def, pm.k)
     }
 
     override fun totalAngleRad(move: MoveCommand): Float {

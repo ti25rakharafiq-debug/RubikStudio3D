@@ -113,3 +113,52 @@ interface PuzzleEngine {
     fun serializeState(): String
     fun restoreState(raw: String): Boolean
 }
+
+/**
+ * KONTRAK V2 - Spesifikasi framing kamera per puzzle.
+ *
+ * Jarak kamera dari pusat puzzle = [boundingRadius] x multiplier:
+ *  - [boundingRadius]            : radius bola pembatas (worst case saat diacak penuh, sudah termasuk margin bevel/celah).
+ *  - [defaultDistanceMultiplier] : jarak awal; seluruh puzzle tampak lega di tengah layar portrait.
+ *  - [minDistanceMultiplier]     : batas zoom-in terdekat.
+ *  - [maxDistanceMultiplier]     : batas zoom-out terjauh (>= 4.5f agar bisa zoom-out sangat jauh).
+ *
+ * Ambil nilainya lewat [PuzzleCatalog.getCameraFraming] atau [PuzzleType.cameraFraming].
+ */
+data class CameraFramingSpec(
+    val boundingRadius: Float,
+    val defaultDistanceMultiplier: Float,
+    val minDistanceMultiplier: Float,
+    val maxDistanceMultiplier: Float
+) {
+    val defaultDistance: Float get() = boundingRadius * defaultDistanceMultiplier
+
+    val minDistance: Float get() = boundingRadius * minDistanceMultiplier
+
+    val maxDistance: Float get() = boundingRadius * maxDistanceMultiplier
+
+    /** Menjepit jarak kamera absolut ke rentang [minDistance]..[maxDistance]. */
+    fun clampDistance(distance: Float): Float = MathUtil.clamp(distance, minDistance, maxDistance)
+
+    /** Salinan dengan [boundingRadius] dikali [factor] (mis. bila engine memakai skala dunia berbeda). */
+    fun scaledBy(factor: Float): CameraFramingSpec = copy(boundingRadius = boundingRadius * factor)
+}
+
+/**
+ * Dimensi fisik per puzzle dalam unit dunia (1 unit = 1 keping lapisan kubus 3x3, kira-kira 19 mm dunia nyata).
+ *  - [edgeLength] : panjang rusuk karakteristik (kubus = sisi kubus, Pyraminx/Megaminx = rusuk polihedron).
+ *  - [cellSize]   : ukuran satu lapisan/keping sepanjang rusuk.
+ *  - [gapRatio]   : celah antar-keping sebagai fraksi [cellSize].
+ *  - [bevelRatio] : radius chamfer sebagai fraksi [cellSize].
+ */
+data class PuzzleGeometrySpec(
+    val edgeLength: Float,
+    val cellSize: Float,
+    val gapRatio: Float,
+    val bevelRatio: Float,
+    val layerCount: Int
+) {
+    val gap: Float get() = cellSize * gapRatio
+
+    val bevel: Float get() = cellSize * bevelRatio
+}

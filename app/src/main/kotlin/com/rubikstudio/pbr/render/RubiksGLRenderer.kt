@@ -17,6 +17,8 @@ import javax.microedition.khronos.egl.EGLDisplay
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.atan
+import kotlin.math.tan
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
@@ -33,14 +35,25 @@ private object ContractAdapter {
     @Volatile
     private var cachedFinishName: String = "CRYSTAL_GLASS"
 
+    @Volatile var puzzleName: String = ""
+        private set
+
+    private fun isBox(c: CubieRenderData): Boolean {
+        val s = c.scale
+        return c.meshKey == "CUBE_BEVEL" && maxOf(s.x, s.y, s.z) - minOf(s.x, s.y, s.z) > 0.02f
+    }
+
     fun cubies(controller: PuzzleController): List<CubieRenderData> {
         val snap = controller.getSnapshot()
         cachedFinishName = snap.finish.name
+        puzzleName = snap.puzzleType.name
         return snap.cubies
     }
 
     fun id(c: CubieRenderData): Int = c.id
-    fun meshKey(c: CubieRenderData): String = c.meshKey
+    fun meshKey(c: CubieRenderData): String = if (isBox(c)) {
+        "BOX_BEVEL_" + listOf(c.scale.x, c.scale.y, c.scale.z).joinToString("_") { Math.round(it * 100f).toString() }
+    } else c.meshKey
 
     fun model(c: CubieRenderData): FloatArray {
         val x = c.orientation.x
@@ -69,9 +82,9 @@ private object ContractAdapter {
         val r21 = 2f * (yz - wx)
         val r22 = 1f - 2f * (xx + yy)
 
-        val sx = c.scale.x
-        val sy = c.scale.y
-        val sz = c.scale.z
+        val sx = if (isBox(c)) 1f else c.scale.x
+        val sy = if (isBox(c)) 1f else c.scale.y
+        val sz = if (isBox(c)) 1f else c.scale.z
 
         return floatArrayOf(
             r00 * sx, r01 * sx, r02 * sx, 0f,
@@ -176,7 +189,8 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         const val MAX_ZOOM = 9.5f
         const val DEFAULT_ZOOM = 6.4f
         const val SWIPE_THRESHOLD_PX = 18f
-        private const val FOV_Y_DEG = 40f
+        private const val FOV_Y_DEG = 56f
+        private const val MAX_RATIO = 3.8f
         private const val INERTIA_DAMPING = 2.8f
         private const val RESET_DURATION_SEC = 0.65f
         private const val FLOOR_HALF_SIZE = 7.5f
@@ -193,14 +207,22 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         QuatMath.mul(QuatMath.axisAngle(1f, 0f, 0f, 0.5f), QuatMath.axisAngle(0f, 1f, 0f, -0.65f))
     )
     private var camQ: FloatArray = defaultQ.copyOf()
-    private var zoom = DEFAULT_ZOOM
+    private var zoom = 1f // rasio jarak terhadap jarak default
+    @Volatile private var minRatio = 0.2f
+    private var radius = 2.6f
+    private var floorR = FLOOR_HALF_SIZE
+    private var boundsKey = ""
+    private var tapCandidate = false
+    private var lastTapTime = 0L
+    private var lastTapX = 0f
+    private var lastTapY = 0f
     private var angVelX = 0f
     private var angVelY = 0f
     private var dragging = false
     private var resetting = false
     private var resetT = 0f
     private var resetFromQ: FloatArray = defaultQ.copyOf()
-    private var resetFromZoom = DEFAULT_ZOOM
+    private var resetFromZoom = 1f
     private var viewportW = 1
     private var viewportH = 1
     private val invViewProj = FloatArray(16)
@@ -252,6 +274,18 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         view.setOnTouchListener { _, e -> onTouchEvent(e) }
     }
 
+    /** factor > 1 memperbesar, factor < 1 memperkecil. */
+    fun zoomBy(factor: Float) {
+        if (factor <= 0f) return
+        synchronized(lock) {
+            resetting = false
+            zoom = (zoom / factor).coerceIn(minRatio, MAX_RATIO)
+        }
+    }
+
+    /** 1.0 = tampilan default; > 1 lebih dekat; < 1 lebih jauh. */
+    fun getZoomRatio(): Float = synchronized(lock) { 1f / zoom }
+
     /** Animasi mulus kembali ke orientasi & zoom awal. */
     fun resetCamera() {
         synchronized(lock) {
@@ -272,7 +306,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         gpuMeshes.clear()
         program = PbrShaderProgram()
         lastFrameNs = 0L
-        floorInitCount = -1
+        boundsKey = ""
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -297,7 +331,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         controller.update(dt)
         val cubies = ContractAdapter.cubies(controller)
         pickList = cubies
-        updateFloorLevel(cubies)
+        updateBounds(cubies)
 
         stepCamera(dt)
         val camPos = buildCameraMatrices()
@@ -311,7 +345,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         prog.setVec3("uCamPos", camPos[0], camPos[1], camPos[2])
         prog.setFloat("uAspect", w.toFloat() / h.toFloat())
         prog.setFloat("uFloorY", floorY)
-        prog.setFloat("uFloorR", FLOOR_HALF_SIZE)
+        prog.setFloat("uFloorR", floorR)
         val fade = ((camPos[1] - floorY) / 2.0f).coerceIn(0f, 1f)
         prog.setFloat("uFloorFade", fade)
 
@@ -462,12 +496,28 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         GpuMesh(ids[0], data.indices.size)
     }
 
-    private fun updateFloorLevel(cubies: List<CubieRenderData>) {
-        if (cubies.isEmpty() || cubies.size == floorInitCount) return
+    /** Radius bola pembatas dari seluruh vertex; dihitung ulang hanya saat puzzle berganti. */
+    private fun updateBounds(cubies: List<CubieRenderData>) {
+        val key = ContractAdapter.puzzleName + ":" + cubies.size
+        if (cubies.isEmpty() || key == boundsKey) return
+        var r2 = 0f
         var maxY = 0f
-        for (c in cubies) maxY = max(maxY, abs(ContractAdapter.model(c)[13]))
-        floorY = -(maxY + 0.62f)
-        floorInitCount = cubies.size
+        for (c in cubies) {
+            val m = ContractAdapter.model(c)
+            val v = meshFor(ContractAdapter.meshKey(c)).vertices
+            for (i in v.indices step BevelMeshBuilder.STRIDE_FLOATS) {
+                val x = m[0] * v[i] + m[4] * v[i + 1] + m[8] * v[i + 2] + m[12]
+                val y = m[1] * v[i] + m[5] * v[i + 1] + m[9] * v[i + 2] + m[13]
+                val z = m[2] * v[i] + m[6] * v[i + 1] + m[10] * v[i + 2] + m[14]
+                r2 = max(r2, x * x + y * y + z * z)
+                maxY = max(maxY, abs(y))
+            }
+        }
+        radius = sqrt(r2)
+        floorY = -(maxY + 0.12f)
+        floorR = max(FLOOR_HALF_SIZE, radius * 2.9f)
+        if (boundsKey.isNotEmpty()) synchronized(lock) { zoom = 1f; resetting = false }
+        boundsKey = key
     }
 
     // =====================================================================
@@ -487,7 +537,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                 val t = min(resetT, 1f)
                 val e = t * t * (3f - 2f * t)
                 camQ = QuatMath.slerp(resetFromQ, defaultQ, e)
-                zoom = resetFromZoom + (DEFAULT_ZOOM - resetFromZoom) * e
+                zoom = resetFromZoom + (1f - resetFromZoom) * e
                 angVelX = 0f; angVelY = 0f
                 if (t >= 1f) resetting = false
             } else if (!dragging) {
@@ -510,13 +560,22 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         val zm: Float
         val w: Int
         val h: Int
-        synchronized(lock) { q = camQ.copyOf(); zm = zoom; w = viewportW; h = viewportH }
+        synchronized(lock) {
+            q = camQ.copyOf()
+            w = viewportW; h = viewportH
+            val aspect = w.toFloat() / h.toFloat()
+            val half = atan(tan(Math.toRadians(FOV_Y_DEG * 0.5).toFloat()) * min(1f, aspect))
+            val def = radius / sin(half) * 1.42f
+            minRatio = radius * 1.25f / def
+            zoom = zoom.coerceIn(minRatio, MAX_RATIO)
+            zm = def * zoom
+        }
         val rot = FloatArray(16)
         QuatMath.toMatrix(q, rot)
         Matrix.setIdentityM(tmpM, 0)
         Matrix.translateM(tmpM, 0, 0f, 0f, -zm)
         Matrix.multiplyMM(viewM, 0, tmpM, 0, rot, 0)
-        Matrix.perspectiveM(projM, 0, FOV_Y_DEG, w.toFloat() / h.toFloat(), 0.1f, 60f)
+        Matrix.perspectiveM(projM, 0, FOV_Y_DEG, w.toFloat() / h.toFloat(), 0.2f, max(120f, zm + floorR + radius))
         Matrix.multiplyMM(vpM, 0, projM, 0, viewM, 0)
         synchronized(lock) {
             hasMatrices = Matrix.invertM(invViewProj, 0, vpM, 0)
@@ -713,6 +772,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                     dragging = true
                 }
                 val hit = pickAt(event.x, event.y)
+                tapCandidate = hit == null
                 if (hit != null) {
                     hitCubieId = hit.cubieId
                     hitNormal = hit.normal
@@ -720,9 +780,19 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                     touchMode = TouchMode.PIECE_PENDING
                 } else {
                     touchMode = TouchMode.ORBIT
+                    // double-tap di area kosong = reset kamera
+                    if (event.eventTime - lastTapTime < 300L &&
+                        hypot(event.x - lastTapX, event.y - lastTapY) < SWIPE_THRESHOLD_PX * 4f) {
+                        lastTapTime = 0L
+                        tapCandidate = false
+                        touchMode = TouchMode.NONE
+                        synchronized(lock) { dragging = false }
+                        resetCamera()
+                    }
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                tapCandidate = false
                 if (event.pointerCount >= 2) {
                     touchMode = TouchMode.PINCH
                     pinchLast = pointerDistance(event)
@@ -730,6 +800,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                 }
             }
             MotionEvent.ACTION_MOVE -> {
+                if (hypot(event.x - downX, event.y - downY) > SWIPE_THRESHOLD_PX) tapCandidate = false
                 when (touchMode) {
                     TouchMode.PIECE_PENDING -> {
                         if (hypot(event.x - downX, event.y - downY) > SWIPE_THRESHOLD_PX) {
@@ -757,7 +828,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                         val dist = pointerDistance(event)
                         if (pinchLast > 1f && dist > 1f) {
                             synchronized(lock) {
-                                zoom = (zoom * pinchLast / dist).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                                zoom = (zoom * pinchLast / dist).coerceIn(minRatio, MAX_RATIO)
                             }
                             pinchLast = dist
                         }
@@ -776,6 +847,12 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (event.actionMasked == MotionEvent.ACTION_UP && tapCandidate &&
+                    event.eventTime - event.downTime < 250L) {
+                    lastTapTime = event.eventTime
+                    lastTapX = downX
+                    lastTapY = downY
+                }
                 synchronized(lock) {
                     dragging = false
                     if (event.eventTime - lastMoveTime > 90L || touchMode != TouchMode.ORBIT) {

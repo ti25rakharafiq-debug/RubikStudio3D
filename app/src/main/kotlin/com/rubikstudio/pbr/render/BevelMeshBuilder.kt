@@ -114,6 +114,14 @@ private class Acc {
         if (cx * sx + cy * sy + cz * sz < 0f) push(a, c, b) else push(a, b, c)
     }
 
+    /** Geser vertex menjauhi pusat: ukuran berubah, lebar bevel & bibir stiker tetap. */
+    fun stretch(d: FloatArray) {
+        for (k in 0 until vc) for (a in 0 until 3) {
+            val i = k * S + a
+            if (vd[i] > 0.01f) vd[i] += d[a] else if (vd[i] < -0.01f) vd[i] -= d[a]
+        }
+    }
+
     fun quad(a: Int, b: Int, c: Int, d: Int) { tri(a, b, c); tri(a, c, d) }
 
     fun finish(snap: Boolean): MeshData {
@@ -175,7 +183,13 @@ object BevelMeshBuilder {
             "SKEWB_PIECE" -> buildSkewb(acc)
             "DODECA_PIECE" -> buildDodeca(acc)
             KEY_INNER_CORE -> buildInnerCore(acc)
-            else -> { buildCubeBevel(acc); snap = true }
+            else -> {
+                buildCubeBevel(acc); snap = true
+                if (meshKey.startsWith("BOX_BEVEL_")) {
+                    val s = meshKey.removePrefix("BOX_BEVEL_").split("_").map { it.toInt() / 100f }
+                    acc.stretch(FloatArray(3) { (s[it] - 1f) / 2f })
+                }
+            }
         }
         return acc.finish(snap)
     }

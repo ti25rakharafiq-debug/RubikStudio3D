@@ -101,12 +101,12 @@ class PbrShaderProgram {
     fun applyFinish(p: FinishParams) {
         setVec3("uBodyColor", p.bodyColor[0], p.bodyColor[1], p.bodyColor[2])
         setFloat("uMetallic", p.metallic)
-        setFloat("uRoughness", p.roughness)
+        setFloat("uRoughness", maxOf(p.roughness, 0.24f))
         setFloat("uBodyMetallic", p.bodyMetallic)
         setFloat("uBodyRoughness", p.bodyRoughness)
-        setFloat("uClearcoat", p.clearcoat)
+        setFloat("uClearcoat", minOf(p.clearcoat, 0.45f))
         setFloat("uGlassAlpha", p.glassAlpha)
-        setFloat("uRimBoost", p.rimBoost)
+        setFloat("uRimBoost", minOf(p.rimBoost, 0.35f))
         setFloat("uAnisotropy", p.anisotropy)
         setFloat("uGrain", p.grain)
         setFloat("uGoldTint", p.goldTint)
@@ -248,9 +248,9 @@ vec3 studioEnv(vec3 d, float rough) {
     float hw = 0.010 + rough * 0.22;
     float hl = exp(-(y * y) / (hw * hw));
     col += vec3(0.55, 0.62, 0.72) * hl * 0.85 * (1.0 - 0.6 * rough);
-    col += vec3(1.00, 0.98, 0.95) * 5.5 * rectLight(d, vec3(0.0, 1.0, 0.25), vec3(0.0, 0.0, 1.0), 0.85, 0.55, soft);
-    col += vec3(1.00, 0.94, 0.86) * 4.0 * rectLight(d, vec3(-1.0, 0.45, 0.35), vec3(0.0, 1.0, 0.0), 0.33, 0.85, soft);
-    col += vec3(0.82, 0.90, 1.00) * 3.2 * rectLight(d, vec3(1.0, 0.30, -0.30), vec3(0.0, 1.0, 0.0), 0.26, 0.80, soft);
+    col += vec3(1.00, 0.98, 0.95) * 2.4 * rectLight(d, vec3(0.0, 1.0, 0.25), vec3(0.0, 0.0, 1.0), 0.85, 0.55, soft);
+    col += vec3(1.00, 0.94, 0.86) * 1.5 * rectLight(d, vec3(-1.0, 0.45, 0.35), vec3(0.0, 1.0, 0.0), 0.33, 0.85, soft);
+    col += vec3(0.82, 0.90, 1.00) * 1.2 * rectLight(d, vec3(1.0, 0.30, -0.30), vec3(0.0, 1.0, 0.0), 0.26, 0.80, soft);
     return col;
 }
 
@@ -323,7 +323,10 @@ vec3 aces(vec3 x) {
 }
 
 vec3 toDisplay(vec3 c) {
-    return pow(aces(c), vec3(1.0 / 2.2));
+    // tone map pada kanal puncak agar hue & saturasi stiker terjaga
+    float peak = max(max(c.r, c.g), max(c.b, 1e-5));
+    vec3 keep = c * (aces(vec3(peak)).r / peak);
+    return pow(mix(aces(c), keep, 0.75), vec3(1.0 / 2.2));
 }
 
 void main() {
@@ -431,7 +434,7 @@ void main() {
         float cd = coatDirect(N, V, L0) * 2.2 + coatDirect(N, V, L1) * 1.6 + coatDirect(N, V, L2) * 1.3;
         float att = 1.0 - Fc * uClearcoat;
         diff *= att;
-        spec = spec * att + cc + vec3(cd) * uClearcoat;
+        spec = spec * att + cc + vec3(cd) * uClearcoat * 0.35;
     }
 
     vec3 outRgb;

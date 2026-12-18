@@ -295,16 +295,6 @@ private fun isRotationMatrix(r: IntArray): Boolean {
 private val POS_LETTER = charArrayOf('R', 'U', 'F')
 private val NEG_LETTER = charArrayOf('L', 'D', 'B')
 
-/**
- * Ketebalan 3 lapisan Mirror Blocks per sumbu (X, Y, Z) dengan kontras dramatis namun tetap
- * berjumlah tepat 3.00 pada tiap sumbu sehingga kubus yang selesai kembali rata sempurna (3 x 3 x 3).
- */
-private val MIRROR_THICKNESS: Array<FloatArray> = arrayOf(
-    floatArrayOf(0.44f, 0.96f, 1.60f),
-    floatArrayOf(0.50f, 0.98f, 1.52f),
-    floatArrayOf(0.42f, 1.00f, 1.58f)
-)
-
 // ================================= ENGINE KUBIK =================================
 
 class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, EngineExtras {
@@ -331,20 +321,34 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
         }
     }
 
+    /** Dimensi tiap lapisan per sumbu. Mirror Blocks membaca langsung dari [MirrorBlocksSpec]. */
     private val thick: Array<FloatArray> = Array(3) { axis ->
-        if (isMirror) MIRROR_THICKNESS[axis].copyOf() else FloatArray(n) { 1f }
+        if (isMirror) MirrorBlocksSpec.thickness(axis).toFloatArray() else FloatArray(n) { 1f }
     }
 
+    /**
+     * Pusat SLOT per sumbu. Mirror Blocks: slot inti seragam berjarak [MirrorBlocksSpec.PITCH]
+     * (mekanisme 3x3 asli); dimensi unik tiap keping dibawa keping itu sendiri lewat [Cubie.mountOffset].
+     */
     private val centers: Array<FloatArray> = Array(3) { axis ->
-        val t = thick[axis]
-        var total = 0f
-        for (v in t) total += v
-        var acc = 0f
-        FloatArray(n) { i ->
-            val c = -total * 0.5f + acc + t[i] * 0.5f
-            acc += t[i]
-            c
+        if (isMirror) {
+            FloatArray(n) { i -> (i - (n - 1) * 0.5f) * MirrorBlocksSpec.PITCH }
+        } else {
+            val t = thick[axis]
+            var total = 0f
+            for (v in t) total += v
+            var acc = 0f
+            FloatArray(n) { i ->
+                val c = -total * 0.5f + acc + t[i] * 0.5f
+                acc += t[i]
+                c
+            }
         }
+    }
+
+    /** Pusat lapisan kondisi solved (rata) per sumbu; Mirror = [MirrorBlocksSpec.layerCenters], lainnya = [centers]. */
+    private val homeCenters: Array<FloatArray> = Array(3) { axis ->
+        if (isMirror) MirrorBlocksSpec.layerCenters(axis).toFloatArray() else centers[axis].copyOf()
     }
 
     private class Cubie(
@@ -355,7 +359,9 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
         val renderScale: F3,
         val colors: IntArray,
         val cubieMeshKey: String,
-        val baseRot: Q4
+        val baseRot: Q4,
+        /** Offset badan-keping dari pusat slot seragam ke pusat padat keping (nol selain Mirror). */
+        val mountOffset: F3
     ) {
         var ix: Int = hx
         var iy: Int = hy
@@ -431,7 +437,14 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
                 max(0.05f, scale.z - gap)
             )
             val (key, baseRot) = resolveCubieGeometry(hx, hy, hz)
-            list.add(Cubie(list.size, hx, hy, hz, st, scale, renderScale, colors, key, baseRot))
+            val mount = if (isMirror) {
+                F3(
+                    homeCenters[0][hx] - centers[0][hx],
+                    homeCenters[1][hy] - centers[1][hy],
+                    homeCenters[2][hz] - centers[2][hz]
+                )
+            } else F3.ZERO
+            list.add(Cubie(list.size, hx, hy, hz, st, scale, renderScale, colors, key, baseRot, mount))
         }
         return list
     }
@@ -524,6 +537,22 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
 
     private fun slotPosition(c: Cubie): F3 = F3(centers[0][c.ix], centers[1][c.iy], centers[2][c.iz])
 
+    /**
+     * Pusat padat keping di dunia: pusat slot seragam + (matriks orientasi keping x offset badan).
+     * Dimensi (dx, dy, dz) dan offset keping ikut orientasi keping, bukan menempel pada slot.
+     */
+    private fun mountedCenter(c: Cubie): F3 {
+        val s = slotPosition(c)
+        if (!isMirror) return s
+        val r = c.rot
+        val o = c.mountOffset
+        return F3(
+            s.x + r[0] * o.x + r[1] * o.y + r[2] * o.z,
+            s.y + r[3] * o.x + r[4] * o.y + r[5] * o.z,
+            s.z + r[6] * o.x + r[7] * o.y + r[8] * o.z
+        )
+    }
+
     private fun stepsOf(mv: CubicMove): Int = (((-mv.sign * mv.quarter) % 4) + 4) % 4
 
     private fun rotatedSlot(c: Cubie, r: IntArray): IntArray {
@@ -558,7 +587,21 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
             for (m in listOf("M", "M'", "E", "E'", "S", "S'")) out.add(cmdOf(m))
         }
         if (n >= 4) {
-            for (m in listOf("Rw", "Rw'", "Lw", "Lw'", "Uw", "Uw'")) out.add(cmdOf(m))
+            // Wide (2 lapisan terluar) untuk keenam sisi: Rw, Lw, Uw, Dw, Fw, Bw (+ ' dan 2).
+            for (f in "RLUDFB") {
+                out.add(cmdOf("${f}w"))
+                out.add(cmdOf("${f}w'"))
+                out.add(cmdOf("${f}w2"))
+            }
+            // Slice dalam: lapisan ke-d dari tiap sisi (2R, 2L, 2U, 3R, ... sampai separuh dimensi N).
+            val maxInner = n / 2
+            for (d in 2..maxInner) {
+                for (f in "RLUDFB") {
+                    out.add(cmdOf("$d$f"))
+                    out.add(cmdOf("$d$f'"))
+                    out.add(cmdOf("$d${f}2"))
+                }
+            }
         }
         return out
     }
@@ -586,27 +629,16 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
 
     override fun buildRenderList(activeMove: MoveCommand?, animAngleRad: Float): List<CubieRenderData> {
         val mv = if (activeMove != null) parse(CoreBridge.labelOf(activeMove)) else null
-        val outAxis = if (mv != null) F3.axisVec(mv.axis, mv.sign) else F3.Y
-        val q = if (mv != null) Q4.fromAxisAngle(outAxis, animAngleRad) else null
-        val totalAngle = if (mv != null) -mv.quarter.toFloat() * (Math.PI.toFloat() * 0.5f) else 0f
-        val frac = if (abs(totalAngle) > 1e-6f) (animAngleRad / totalAngle).coerceIn(0f, 1.15f) else 1f
-        val endMat = if (mv != null) axisMatrix(mv.axis, stepsOf(mv)) else ID3
+        val q = if (mv != null) Q4.fromAxisAngle(F3.axisVec(mv.axis, mv.sign), animAngleRad) else null
         val out = ArrayList<CubieRenderData>(cubies.size)
         for (c in cubies) {
-            var pos = slotPosition(c)
+            var pos = mountedCenter(c)
             var rot = (Q4.fromMatrix(c.rot) * c.baseRot).normalized()
             var active = false
             if (mv != null && q != null && inLayer(c, mv)) {
-                val start = pos
-                pos = q.rotate(start)
-                if (isMirror) {
-                    val ns = rotatedSlot(c, endMat)
-                    val endSlot = F3(centers[0][ns[0]], centers[1][ns[1]], centers[2][ns[2]])
-                    val endGeom = Q4.fromAxisAngle(outAxis, totalAngle).rotate(start)
-                    // Sedikit radial lift di tengah putaran agar keping Mirror tebal bersih melewati tetangga
-                    val lift = sin(PI.toFloat() * frac.coerceIn(0f, 1f)) * 0.04f
-                    pos = pos + (endSlot - endGeom) * frac + outAxis * (lift * mv.sign.toFloat())
-                }
+                // RIGID-BODY: seluruh keping satu lapisan berputar kaku pada sumbu & pusat putar yang sama.
+                // Tanpa interpolasi geser slot dan tanpa lift palsu, sehingga tidak ada keping meluncur menembus tetangga.
+                pos = q.rotate(pos)
                 rot = (q * rot).normalized()
                 active = true
             }
@@ -619,12 +651,14 @@ class CubicPuzzleEngine(override val puzzleType: PuzzleType) : PuzzleEngine, Eng
         if (isMirror) {
             for (c in cubies) {
                 val r = c.rot
+                val p = mountedCenter(c)
                 for (a in 0..2) {
                     val ext = abs(r[a * 3]).toFloat() * c.scale.x +
                         abs(r[a * 3 + 1]).toFloat() * c.scale.y +
                         abs(r[a * 3 + 2]).toFloat() * c.scale.z
-                    val slot = thick[a][coordOf(c, a)]
-                    if (abs(ext - slot) > 1e-3f) return false
+                    val k = coordOf(c, a)
+                    if (abs(ext - thick[a][k]) > 1e-3f) return false
+                    if (abs(p.comp(a) - homeCenters[a][k]) > 1e-3f) return false
                 }
             }
             return true

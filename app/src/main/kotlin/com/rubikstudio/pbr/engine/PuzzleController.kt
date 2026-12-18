@@ -1,28 +1,58 @@
 package com.rubikstudio.pbr.engine
 
 import com.rubikstudio.pbr.core.*
-import kotlin.math.abs
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.random.Random
 
 enum class SpeedrunState { IDLE, INSPECTING, READY, RUNNING, STOPPED }
 
-private fun createEngines(type: PuzzleType): Pair<PuzzleEngine, EngineExtras> = when (type) {
-    PuzzleType.PYRAMINX, PuzzleType.MASTERMORPHIX, PuzzleType.SKEWB, PuzzleType.MEGAMINX -> {
-        val e = PolyhedralPuzzleEngine(type)
-        Pair(e, e)
+/** Cadangan EngineExtras bila engine baru hanya mengimplementasikan PuzzleEngine. */
+private class FallbackExtras(private val engine: PuzzleEngine) : EngineExtras {
+    override fun scrambleMoves(): List<MoveCommand> = engine.getAvailableMoves()
+
+    override fun moveFromLabel(label: String): MoveCommand? {
+        val moves = engine.getAvailableMoves()
+        val direct = moves.firstOrNull { it.label == label }
+        if (direct != null) return direct
+        val base = MoveLabels.invertLabel(label)
+        val opposite = moves.firstOrNull { it.label == base }
+        return opposite?.inverse()
     }
-    else -> {
-        val e = CubicPuzzleEngine(type)
-        Pair(e, e)
+
+    override fun totalAngleRad(move: MoveCommand): Float = move.angleRad
+
+    override fun turnsOf(move: MoveCommand): Int = if (move.label.endsWith("2")) 2 else 1
+}
+
+private fun extrasOf(engine: PuzzleEngine): EngineExtras =
+    (engine as? EngineExtras) ?: FallbackExtras(engine)
+
+private fun createEngines(type: PuzzleType): Pair<PuzzleEngine, EngineExtras> {
+    val engine: PuzzleEngine = when (type) {
+        PuzzleType.PYRAMINX, PuzzleType.MASTERMORPHIX, PuzzleType.SKEWB, PuzzleType.MEGAMINX ->
+            PolyhedralPuzzleEngine(type)
+        PuzzleType.PUZZLE_1X1, PuzzleType.PUZZLE_2X2X1, PuzzleType.PUZZLE_7X7 ->
+            ExtCubicPuzzleEngine(type)
+        PuzzleType.IVY_CUBE, PuzzleType.REDI_CUBE, PuzzleType.FISHER_CUBE, PuzzleType.GHOST_CUBE ->
+            CornerTurnAndShapeModEngine(type)
+        PuzzleType.SQUARE_1, PuzzleType.GIGAMINX, PuzzleType.PETAMINX ->
+            SquareOneAndGigaPetaEngine(type)
+        else -> CubicPuzzleEngine(type)
     }
+    return Pair(engine, extrasOf(engine))
 }
 
 /**
  * Pengelola utama status permainan (dipakai Renderer, UI HUD, dan MainActivity).
  * Panggil [update] tiap frame, lalu gambar dengan [buildRenderList].
- * Semua gerakan berjalan lewat antrean + animasi; status engine berubah saat animasi selesai.
+ *
+ * Thread-safe: seluruh state, antrean, dan engine aktif dilindungi satu [ReentrantLock]
+ * (UI thread <-> GL thread). Callback (onSliceSnapped, onPuzzleSolved, onInvalidSwipe) dijalankan
+ * SETELAH lock dilepas agar tidak terjadi deadlock.
+ * moveQueue/undoStack/redoStack tetap public untuk kompatibilitas, tetapi hanya boleh DIBACA di luar controller.
  */
 class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
 
@@ -39,12 +69,54 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
         private const val SAVE_HEADER = "RUBIKSAVE/1"
     }
 
+    // ------------------------------ Lock & event ------------------------------
+
+    private val lock = ReentrantLock()
+    private val pendingEvents: ArrayDeque<() -> Unit> = ArrayDeque()
+
+    private inline fun <T> locked(block: () -> T): T {
+        lock.lock()
+        val result = try {
+            block()
+        } finally {
+            lock.unlock()
+        }
+        if (!lock.isHeldByCurrentThread) flushEvents()
+        return result
+    }
+
+    private fun postEvent(ev: () -> Unit) {
+        pendingEvents.addLast(ev)
+    }
+
+    private fun pollEvent(): (() -> Unit)? {
+        lock.lock()
+        try {
+            return if (pendingEvents.isEmpty()) null else pendingEvents.removeFirst()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun flushEvents() {
+        while (true) {
+            val ev = pollEvent() ?: return
+            try {
+                ev()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     // ------------------------------ State publik ------------------------------
 
+    @Volatile
     var currentPuzzleType: PuzzleType = initialType
         private set
+    @Volatile
     var currentFinish: FinishMaterial = CoreBridge.defaultFinish()
         private set
+    @Volatile
     var controlMode: ControlMode = CoreBridge.defaultControlMode()
         private set
 
@@ -52,34 +124,44 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
     val undoStack: ArrayDeque<MoveCommand> = ArrayDeque()
     val redoStack: ArrayDeque<MoveCommand> = ArrayDeque()
 
+    @Volatile
     var activeMove: MoveCommand? = null
         private set
     /** Progres linear 0..1 gerakan aktif. Sudut render memakai kurva ease-out + overshoot (lihat [animAngleRad]). */
+    @Volatile
     var animProgress: Float = 0f
         private set
+    @Volatile
     var isSolved: Boolean = true
         private set
+    @Volatile
     var moveCount: Int = 0
         private set
 
     /** Bila true, setelah scramble ada inspeksi 15 detik (gaya WCA) sebelum timer berjalan. */
+    @Volatile
     var inspectionEnabled: Boolean = false
+    @Volatile
     var speedrunState: SpeedrunState = SpeedrunState.IDLE
         private set
+    @Volatile
     var inspectionRemainingSec: Float = 0f
         private set
 
     val elapsedMs: Long
-        get() = (elapsedSec * 1000.0).toLong()
+        get() = locked { (elapsedSec * 1000.0).toLong() }
     val canUndo: Boolean
-        get() = undoStack.isNotEmpty()
+        get() = locked { undoStack.isNotEmpty() }
     val canRedo: Boolean
-        get() = redoStack.isNotEmpty()
+        get() = locked { redoStack.isNotEmpty() }
     val isAnimating: Boolean
         get() = activeMove != null
 
+    @Volatile
     var onSliceSnapped: ((MoveCommand) -> Unit)? = null
+    @Volatile
     var onPuzzleSolved: ((PuzzleType, Long, Int) -> Unit)? = null
+    @Volatile
     var onInvalidSwipe: (() -> Unit)? = null
 
     // ------------------------------ State internal ------------------------------
@@ -97,33 +179,39 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
     private var activeKind: Int = KIND_USER
     private var activeDuration: Float = BASE_MOVE_DURATION_SEC
     private var activeTotalAngle: Float = 0f
+    @Volatile
     private var elapsedSec: Double = 0.0
     private var scrambled: Boolean = false
 
     /** Sudut render gerakan aktif (rad): cubic-out dengan sedikit overshoot "magnetic snap" di ujung. */
     val animAngleRad: Float
-        get() {
-            if (activeMove == null) return 0f
-            val t = animProgress.coerceIn(0f, 1f)
-            val u = t - 1f
-            val f = 1f + 1.8f * u * u * u + 0.8f * u * u
-            return f * activeTotalAngle
+        get() = locked {
+            if (activeMove == null) {
+                0f
+            } else {
+                val t = animProgress.coerceIn(0f, 1f)
+                val u = t - 1f
+                val f = 1f + 1.8f * u * u * u + 0.8f * u * u
+                f * activeTotalAngle
+            }
         }
 
     // ------------------------------ Pemilihan ------------------------------
 
     fun selectPuzzle(type: PuzzleType) {
-        engines = createEngines(type)
-        currentPuzzleType = type
-        clearRuntimeState()
+        locked {
+            engines = createEngines(type)
+            currentPuzzleType = type
+            clearRuntimeState()
+        }
     }
 
     fun selectFinish(finish: FinishMaterial) {
-        currentFinish = finish
+        locked { currentFinish = finish }
     }
 
     fun setControlMode(mode: ControlMode) {
-        controlMode = mode
+        locked { controlMode = mode }
     }
 
     private fun clearRuntimeState() {
@@ -152,16 +240,16 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
     }
 
     fun enqueueMove(move: MoveCommand) {
-        enqueueInternal(move, KIND_USER)
+        locked { enqueueInternal(move, KIND_USER) }
     }
 
     /** Mengantre gerakan berdasarkan label ("R", "U'", "Rw", "2R", ...). Mengembalikan false bila label tidak valid. */
-    fun enqueueMoveByLabel(label: String): Boolean {
-        val mv = extras.moveFromLabel(label) ?: return false
-        return enqueueInternal(mv, KIND_USER)
+    fun enqueueMoveByLabel(label: String): Boolean = locked {
+        val mv = extras.moveFromLabel(label)
+        if (mv == null) false else enqueueInternal(mv, KIND_USER)
     }
 
-    fun getAvailableMoves(): List<MoveCommand> = engine.getAvailableMoves()
+    fun getAvailableMoves(): List<MoveCommand> = locked { engine.getAvailableMoves() }
 
     /** Kebalikan gerakan dibangun oleh engine puzzle aktif agar sumbu putar & flag wide-nya tepat. */
     private fun inverseOf(move: MoveCommand): MoveCommand {
@@ -173,37 +261,44 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
      * Menangani swipe di permukaan. Mengembalikan true bila gerakan berhasil diantre.
      * Swipe diabaikan (false) bila antrean sudah menumpuk agar gerakan tetap sesuai tampilan.
      */
-    fun handleSurfaceSwipe(cubieId: Int, faceNormal: Vec3, worldSwipeDir: Vec3): Boolean {
-        if (moveQueue.size >= 2) return false
-        val mv = engine.resolveSwipeMove(cubieId, faceNormal, worldSwipeDir)
-        if (mv == null) {
-            onInvalidSwipe?.invoke()
-            return false
+    fun handleSurfaceSwipe(cubieId: Int, faceNormal: Vec3, worldSwipeDir: Vec3): Boolean = locked {
+        if (moveQueue.size >= 2) {
+            false
+        } else {
+            val mv = engine.resolveSwipeMove(cubieId, faceNormal, worldSwipeDir)
+            if (mv == null) {
+                val cb = onInvalidSwipe
+                if (cb != null) postEvent { cb() }
+                false
+            } else {
+                enqueueInternal(mv, KIND_USER)
+            }
         }
-        return enqueueInternal(mv, KIND_USER)
     }
 
     // ------------------------------ Acak / undo / redo / petunjuk ------------------------------
 
-    /** Jumlah langkah acak yang memadai untuk tiap puzzle (dipakai saat steps <= 0). */
-    fun recommendedScrambleSteps(type: PuzzleType = currentPuzzleType): Int = when (type) {
-        PuzzleType.CUBE_2X2 -> 14
-        PuzzleType.CUBE_3X3, PuzzleType.MIRROR_3X3, PuzzleType.WINDMILL_3X3, PuzzleType.SPHERE_3X3 -> 25
-        PuzzleType.CUBE_4X4 -> 40
-        PuzzleType.CUBE_5X5 -> 50
-        PuzzleType.CUBE_6X6 -> 60
-        PuzzleType.PYRAMINX, PuzzleType.SKEWB -> 18
-        PuzzleType.MASTERMORPHIX -> 20
-        PuzzleType.MEGAMINX -> 50
-    }
+    /** Jumlah langkah acak yang memadai untuk tiap puzzle (dipakai saat steps <= 0). Sumber: [PuzzleCatalog]. */
+    fun recommendedScrambleSteps(type: PuzzleType = currentPuzzleType): Int =
+        PuzzleCatalog.recommendedScrambleSteps(type)
 
     /** [steps] <= 0 (bawaan) = jumlah otomatis sesuai puzzle; nilai positif dipakai apa adanya (1..200). */
     fun scramble(steps: Int = 0) {
-        if (activeMove != null) finishActive()
-        moveQueue.clear()
-        queueKinds.clear()
+        locked { scrambleLocked(steps) }
+    }
+
+    private fun scrambleLocked(steps: Int) {
         val pool = extras.scrambleMoves()
         if (pool.isEmpty()) return
+        // Buang animasi/antrean berjalan, kosongkan riwayat, dan kembalikan puzzle ke kondisi solved
+        // sebelum mengacak, agar Hint tidak menumpuk saat Acak ditekan berulang kali.
+        activeMove = null
+        animProgress = 0f
+        moveQueue.clear()
+        queueKinds.clear()
+        history.clear()
+        engine.reset()
+
         val count = (if (steps <= 0) recommendedScrambleSteps() else steps).coerceIn(1, 200)
         var prevKey: String? = null
         for (i in 0 until count) {
@@ -227,36 +322,48 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
     }
 
     fun undo() {
-        if (activeMove != null || moveQueue.isNotEmpty()) return
-        if (undoStack.isEmpty()) return
-        val original = undoStack.removeLast()
-        redoStack.addLast(original)
-        enqueueInternal(inverseOf(original), KIND_UNDO)
+        locked {
+            if (activeMove == null && moveQueue.isEmpty() && undoStack.isNotEmpty()) {
+                val original = undoStack.removeLast()
+                redoStack.addLast(original)
+                enqueueInternal(inverseOf(original), KIND_UNDO)
+            }
+        }
     }
 
     fun redo() {
-        if (activeMove != null || moveQueue.isNotEmpty()) return
-        if (redoStack.isEmpty()) return
-        enqueueInternal(redoStack.removeLast(), KIND_REDO)
+        locked {
+            if (activeMove == null && moveQueue.isEmpty() && redoStack.isNotEmpty()) {
+                enqueueInternal(redoStack.removeLast(), KIND_REDO)
+            }
+        }
     }
 
     fun resetSolved() {
-        engine.reset()
-        clearRuntimeState()
+        locked {
+            engine.reset()
+            clearRuntimeState()
+        }
     }
 
     /** Petunjuk cerdas: membalik 1 langkah terakhir dari riwayat acakan/gerakan menuju solusi. */
     fun triggerHintStep() {
-        if (activeMove != null || moveQueue.isNotEmpty()) return
-        if (history.isEmpty()) return
-        val last = history.last()
-        enqueueInternal(inverseOf(last), KIND_HINT)
+        locked {
+            if (activeMove == null && moveQueue.isEmpty() && history.isNotEmpty()) {
+                val last = history.last()
+                enqueueInternal(inverseOf(last), KIND_HINT)
+            }
+        }
     }
 
     // ------------------------------ Loop pembaruan ------------------------------
 
     fun update(deltaSec: Float) {
         if (!(deltaSec > 0f)) return
+        locked { updateLocked(deltaSec) }
+    }
+
+    private fun updateLocked(deltaSec: Float) {
         tickTimer(deltaSec)
         var remaining = min(deltaSec, 0.1f)
         var guard = 0
@@ -345,7 +452,8 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
             }
         }
 
-        onSliceSnapped?.invoke(mv)
+        val snapCb = onSliceSnapped
+        if (snapCb != null) postEvent { snapCb(mv) }
 
         val solved = engine.checkSolved()
         isSolved = solved
@@ -355,10 +463,16 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
             history.clear()
             if (wasScrambled) {
                 val wasRunning = speedrunState == SpeedrunState.RUNNING
-                val finalMs = elapsedMs
+                val finalMs = (elapsedSec * 1000.0).toLong()
                 speedrunState = if (wasRunning) SpeedrunState.STOPPED else SpeedrunState.IDLE
                 if (kind == KIND_USER || kind == KIND_REDO) {
-                    onPuzzleSolved?.invoke(currentPuzzleType, if (wasRunning) finalMs else 0L, moveCount)
+                    val solvedCb = onPuzzleSolved
+                    if (solvedCb != null) {
+                        val t = currentPuzzleType
+                        val ms = if (wasRunning) finalMs else 0L
+                        val mc = moveCount
+                        postEvent { solvedCb(t, ms, mc) }
+                    }
                 }
             }
         }
@@ -378,33 +492,62 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
 
     // ------------------------------ Render & snapshot ------------------------------
 
-    fun buildRenderList(): List<CubieRenderData> = engine.buildRenderList(activeMove, animAngleRad)
+    fun buildRenderList(): List<CubieRenderData> = locked {
+        engine.buildRenderList(activeMove, animAngleRad)
+    }
 
-    fun getSnapshot(): PuzzleStateSnapshot = CoreBridge.snapshot(
-        currentPuzzleType,
-        isSolved,
-        moveCount,
-        elapsedMs,
-        speedrunState == SpeedrunState.INSPECTING,
-        max(0f, inspectionRemainingSec),
-        speedrunState == SpeedrunState.RUNNING,
-        moveQueue.size + (if (activeMove != null) 1 else 0),
-        undoStack.isNotEmpty(),
-        redoStack.isNotEmpty(),
-        activeMove != null,
-        currentFinish,
-        buildRenderList(),
-        undoStack.lastOrNull()?.let { CoreBridge.labelOf(it) } ?: ""
-    )
+    /** Snapshot penuh (termasuk daftar cubie). Berat: jangan dipanggil tiap frame dari HUD. */
+    fun getSnapshot(): PuzzleStateSnapshot = locked {
+        CoreBridge.snapshot(
+            currentPuzzleType,
+            isSolved,
+            moveCount,
+            elapsedMs,
+            speedrunState == SpeedrunState.INSPECTING,
+            max(0f, inspectionRemainingSec),
+            speedrunState == SpeedrunState.RUNNING,
+            moveQueue.size + (if (activeMove != null) 1 else 0),
+            undoStack.isNotEmpty(),
+            redoStack.isNotEmpty(),
+            activeMove != null,
+            currentFinish,
+            buildRenderList(),
+            undoStack.lastOrNull()?.let { CoreBridge.labelOf(it) } ?: ""
+        )
+    }
+
+    /** Snapshot ringan untuk HUD: TANPA buildRenderList() dan tanpa alokasi daftar cubie. */
+    fun getHudSnapshot(): HudSnapshot = locked {
+        val scrambling = (activeMove != null && activeKind == KIND_SCRAMBLE) ||
+            (queueKinds.isNotEmpty() && queueKinds.first() == KIND_SCRAMBLE)
+        HudSnapshot(
+            elapsedMs = elapsedMs,
+            moveCount = moveCount,
+            isSolved = isSolved,
+            canUndo = undoStack.isNotEmpty(),
+            canRedo = redoStack.isNotEmpty(),
+            lastMoveLabel = undoStack.lastOrNull()?.label,
+            isScrambling = scrambling,
+            isAnimating = activeMove != null,
+            recommendedScrambleSteps = PuzzleCatalog.recommendedScrambleSteps(currentPuzzleType),
+            activePuzzleType = currentPuzzleType,
+            finish = currentFinish,
+            isInspecting = speedrunState == SpeedrunState.INSPECTING,
+            inspectionRemainingSec = ceil(max(0f, inspectionRemainingSec)).toInt()
+        )
+    }
 
     // ------------------------------ Simpan / muat ------------------------------
 
     private fun labelsOf(d: ArrayDeque<MoveCommand>): String =
         d.joinToString(",") { CoreBridge.labelOf(it) }
 
-    fun exportSaveData(): String {
-        // Selesaikan gerakan berjalan agar status engine konsisten dengan riwayat.
-        if (activeMove != null) finishActive()
+    /**
+     * Read-only: tidak mengubah state aktif dan tidak menyelesaikan gerakan berjalan.
+     * Gerakan yang sedang beranimasi/antre belum tercatat di engine, riwayat, maupun moveCount,
+     * sehingga data yang diekspor tetap konsisten.
+     */
+    fun exportSaveData(): String = locked {
         val sb = StringBuilder()
         sb.append(SAVE_HEADER).append('\n')
         sb.append("type=").append(currentPuzzleType.name).append('\n')
@@ -419,11 +562,13 @@ class PuzzleController(initialType: PuzzleType = PuzzleType.CUBE_3X3) {
         sb.append("history=").append(labelsOf(history)).append('\n')
         sb.append("undo=").append(labelsOf(undoStack)).append('\n')
         sb.append("redo=").append(labelsOf(redoStack)).append('\n')
-        return sb.toString()
+        sb.toString()
     }
 
     /** Memuat data simpanan. Mengembalikan false (tanpa mengubah apa pun) bila data tidak valid. */
-    fun importSaveData(data: String): Boolean {
+    fun importSaveData(data: String): Boolean = locked { importLocked(data) }
+
+    private fun importLocked(data: String): Boolean {
         try {
             val lines = data.split('\n')
             if (lines.isEmpty() || lines[0].trim() != SAVE_HEADER) return false

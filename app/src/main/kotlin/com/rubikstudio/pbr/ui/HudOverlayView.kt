@@ -14,7 +14,9 @@ import android.view.View
 import android.view.WindowInsets
 import android.widget.FrameLayout
 import com.rubikstudio.pbr.core.ControlMode
-import com.rubikstudio.pbr.core.PuzzleStateSnapshot
+import com.rubikstudio.pbr.core.HudSnapshot
+import com.rubikstudio.pbr.core.PuzzleCatalog
+import com.rubikstudio.pbr.core.PuzzleType
 import com.rubikstudio.pbr.engine.PuzzleController
 import java.util.Locale
 import kotlin.math.max
@@ -91,7 +93,16 @@ class HudOverlayView @JvmOverloads constructor(
 
     private var activeMode: ControlMode = ControlMode.SWIPE_360
     private var modeSlideFraction: Float = 0f // 0f = SWIPE_360, 1f = NOTATION_KEYPAD
-    private var lastSnapshot: PuzzleStateSnapshot = controller.getSnapshot()
+    private var lastHud: HudSnapshot = controller.getHudSnapshot()
+
+    // Pelacak perubahan: keypad hanya disinkronkan bila nilai di bawah benar-benar berubah.
+    private var syncValid = false
+    private var syncMoveCount = 0
+    private var syncLastLabel: String? = null
+    private var syncSolved = false
+    private var syncCanUndo = false
+    private var syncCanRedo = false
+    private var syncType: PuzzleType? = null
 
     private val keypadView = NotationKeypadView(context, controller)
     private val selectorSheet = PuzzleSelectorSheet(context, controller)
@@ -168,7 +179,8 @@ class HudOverlayView @JvmOverloads constructor(
     private val frameTicker = object : Runnable {
         override fun run() {
             if (!isAttachedToWindow) return
-            lastSnapshot = controller.getSnapshot()
+            val hud = controller.getHudSnapshot()
+            lastHud = hud
 
             val targetSlide = if (activeMode == ControlMode.NOTATION_KEYPAD) 1f else 0f
             if (modeSlideFraction != targetSlide) {
@@ -181,9 +193,7 @@ class HudOverlayView @JvmOverloads constructor(
                 updateModeThumbRect()
             }
 
-            if (activeMode == ControlMode.NOTATION_KEYPAD && keypadView.visibility == View.VISIBLE) {
-                keypadView.syncWithSnapshot(lastSnapshot)
-            }
+            syncKeypadIfChanged(hud)
             invalidate()
             postOnAnimation(this)
         }
@@ -357,7 +367,7 @@ class HudOverlayView @JvmOverloads constructor(
 
     private fun drawHudChrome(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
-        val snap = lastSnapshot
+        val snap = lastHud
 
         // --- TOP BAR: selector Rubik & Material ---
         val topPressed = pressedButton == HudButtonId.SELECTOR_PUZZLE || pressedButton == HudButtonId.SELECTOR_FINISH
@@ -374,7 +384,7 @@ class HudOverlayView @JvmOverloads constructor(
         val textMaxW = topBarRect.width() - pad * 2f
         drawTextFit(
             canvas,
-            "${snap.puzzleType.displayName}  ▾",
+            "${snap.activePuzzleType.displayName}  ▾",
             topBarRect.left + pad,
             topBarRect.top + dp(18f),
             textMaxW,
@@ -416,13 +426,13 @@ class HudOverlayView @JvmOverloads constructor(
             "INSPEKSI ${snap.inspectionRemainingSec}s"
         } else {
             timerPaint.color = if (solvedNow) GlassTheme.ACCENT_EMERALD else GlassTheme.TEXT_PRIMARY
-            GlassTheme.formatTimer(snap.elapsedMillis)
+            GlassTheme.formatTimer(snap.elapsedMs)
         }
         val inPad = dp(12f)
         canvas.drawText(timerText, telemetryRect.left + inPad, teleCy, timerPaint)
 
-        val tps = if (snap.elapsedMillis > 100L && snap.moveCount > 0) {
-            snap.moveCount / (snap.elapsedMillis / 1000.0)
+        val tps = if (snap.elapsedMs > 100L && snap.moveCount > 0) {
+            snap.moveCount / (snap.elapsedMs / 1000.0)
         } else {
             0.0
         }
@@ -446,7 +456,7 @@ class HudOverlayView @JvmOverloads constructor(
             val banY = centeredBaseline(solvedBannerRect.centerY(), solvedPaint)
             drawTextFit(
                 canvas,
-                "★ SELESAI • ${GlassTheme.formatTimer(snap.elapsedMillis)} • ${snap.moveCount} gerak ★",
+                "★ SELESAI • ${GlassTheme.formatTimer(snap.elapsedMs)} • ${snap.moveCount} gerak ★",
                 solvedBannerRect.centerX(),
                 banY,
                 solvedBannerRect.width() - dp(20f),
@@ -684,10 +694,32 @@ class HudOverlayView @JvmOverloads constructor(
             HudButtonId.MODE_SWIPE -> setControlMode(ControlMode.SWIPE_360)
             HudButtonId.MODE_KEYPAD -> setControlMode(ControlMode.NOTATION_KEYPAD)
 
-            HudButtonId.ACTION_SCRAMBLE -> controller.scramble(25)
+            HudButtonId.ACTION_SCRAMBLE -> controller.scramble(PuzzleCatalog.recommendedScrambleSteps(lastHud.activePuzzleType))
             HudButtonId.ACTION_HINT -> controller.triggerHintStep()
-            HudButtonId.ACTION_UNDO -> if (lastSnapshot.canUndo) controller.undo()
+            HudButtonId.ACTION_UNDO -> if (lastHud.canUndo) controller.undo()
             HudButtonId.ACTION_RESET -> controller.resetSolved()
+        }
+    }
+
+    /** Sinkronkan keypad hanya saat moveCount, lastMoveLabel, isSolved, undo/redo, atau puzzle aktif berubah. */
+    private fun syncKeypadIfChanged(hud: HudSnapshot) {
+        val changed = !syncValid ||
+            hud.moveCount != syncMoveCount ||
+            hud.lastMoveLabel != syncLastLabel ||
+            hud.isSolved != syncSolved ||
+            hud.canUndo != syncCanUndo ||
+            hud.canRedo != syncCanRedo ||
+            hud.activePuzzleType != syncType
+        if (!changed) return
+        syncValid = true
+        syncMoveCount = hud.moveCount
+        syncLastLabel = hud.lastMoveLabel
+        syncSolved = hud.isSolved
+        syncCanUndo = hud.canUndo
+        syncCanRedo = hud.canRedo
+        syncType = hud.activePuzzleType
+        if (activeMode == ControlMode.NOTATION_KEYPAD && keypadView.visibility == View.VISIBLE) {
+            keypadView.syncWithSnapshot(controller.getSnapshot())
         }
     }
 

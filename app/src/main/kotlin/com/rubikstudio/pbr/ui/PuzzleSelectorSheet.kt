@@ -15,7 +15,9 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
 import com.rubikstudio.pbr.core.FinishMaterial
+import com.rubikstudio.pbr.core.PuzzleCatalog
 import com.rubikstudio.pbr.core.PuzzleFamily
+import com.rubikstudio.pbr.core.PuzzleTier
 import com.rubikstudio.pbr.core.PuzzleType
 import com.rubikstudio.pbr.engine.PuzzleController
 import kotlin.math.abs
@@ -42,6 +44,12 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
     private data class PuzzleCardSlot(
         val puzzle: PuzzleType,
         val rect: RectF
+    )
+
+    private data class TierHeaderSlot(
+        val tier: PuzzleTier,
+        val rect: RectF,
+        val count: Int
     )
 
     private data class FinishCardSlot(
@@ -108,8 +116,51 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         )
     )
 
+    private val extraPuzzleInfoMap: Map<PuzzleType, PuzzleInfo> = mapOf(
+        PuzzleType.PUZZLE_1X1 to PuzzleInfo(
+            "KUBIK NxN", "1 keping",
+            "Satu kubus dengan 6 sisi berwarna. Latihan orientasi dan notasi paling dasar."
+        ),
+        PuzzleType.PUZZLE_2X2X1 to PuzzleInfo(
+            "MOD KUBIK", "4 keping",
+            "Menara pipih 2×2×1. Putaran 180° dan hanya sedikit kombinasi."
+        ),
+        PuzzleType.IVY_CUBE to PuzzleInfo(
+            "MOD SUDUT", "8 keping",
+            "Putaran 120° pada sudut dengan 4 kelopak. Mudah dipahami dan cepat selesai."
+        ),
+        PuzzleType.REDI_CUBE to PuzzleInfo(
+            "MOD SUDUT", "20 keping",
+            "Putaran sudut bentuk kelopak: 8 sudut dan 12 tepi yang saling berpindah."
+        ),
+        PuzzleType.FISHER_CUBE to PuzzleInfo(
+            "MOD SUDUT", "26 keping",
+            "Mod 3×3 dengan putaran sudut. Bentuk keping berubah saat lapisan diputar."
+        ),
+        PuzzleType.SQUARE_1 to PuzzleInfo(
+            "MOD BENTUK", "16 keping",
+            "Dua lapis dengan keping 30° dan 60°. Bentuk dan warna harus dibereskan."
+        ),
+        PuzzleType.GIGAMINX to PuzzleInfo(
+            "POLIHEDRAL", "5 lapis",
+            "Megaminx raksasa berlapis 5. Ratusan keping di 12 sisi dodekahedron."
+        ),
+        PuzzleType.PUZZLE_7X7 to PuzzleInfo(
+            "KUBIK NxN", "218 keping",
+            "Kubus 7 lapisan dengan pusat 5×5 per sisi. Reduksi panjang dan penuh kesabaran."
+        ),
+        PuzzleType.GHOST_CUBE to PuzzleInfo(
+            "MOD KUBIK", "26 keping",
+            "Mod 3×3 dengan keping tak seragam sehingga warna tidak membantu."
+        ),
+        PuzzleType.PETAMINX to PuzzleInfo(
+            "POLIHEDRAL", "7 lapis",
+            "Megaminx 7 lapis. Ujian akhir dengan ribuan keping di 12 sisi."
+        )
+    )
+
     private fun infoFor(puzzle: PuzzleType): PuzzleInfo =
-        puzzleInfoMap[puzzle] ?: PuzzleInfo("RUBIK", "-", puzzle.subtitle)
+        puzzleInfoMap[puzzle] ?: extraPuzzleInfoMap[puzzle] ?: PuzzleInfo("RUBIK", "-", puzzle.subtitle)
 
     var onDismissed: (() -> Unit)? = null
 
@@ -138,6 +189,7 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
     private val contentClipRect = RectF()
 
     private val puzzleSlots = ArrayList<PuzzleCardSlot>()
+    private val headerSlots = ArrayList<TierHeaderSlot>()
     private val finishSlots = ArrayList<FinishCardSlot>()
     private val descLines = HashMap<PuzzleType, List<String>>()
 
@@ -207,6 +259,21 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeWidth = GlassTheme.dp(context, 1.25f)
         strokeJoin = Paint.Join.ROUND
+    }
+    private val tierBadgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = GlassTheme.sp(context, 10.5f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val tierCountPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = GlassTheme.TEXT_MUTED
+        textSize = GlassTheme.sp(context, 10f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.RIGHT
+    }
+    private val tierLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = GlassTheme.dp(context, 1f)
     }
     private val iconPath = Path()
     private val tmpRect = RectF()
@@ -352,17 +419,31 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         }
 
         if (activeTab == 0) {
-            val puzzles = PuzzleType.values()
+            headerSlots.clear()
             val cardH = GlassTheme.dp(context, 136f)
-            for (i in puzzles.indices) {
-                val r = i / cols
-                val c = i % cols
-                val left = contentClipRect.left + c * (cardW + gap)
-                val top = contentClipRect.top + r * (cardH + gap)
-                puzzleSlots.add(PuzzleCardSlot(puzzles[i], RectF(left, top, left + cardW, top + cardH)))
+            val headerH = GlassTheme.dp(context, 30f)
+            var cursorY = contentClipRect.top
+            for (tier in PuzzleTier.values()) {
+                val members = PuzzleCatalog.typesInTier(tier)
+                if (members.isEmpty()) continue
+                headerSlots.add(
+                    TierHeaderSlot(
+                        tier,
+                        RectF(contentClipRect.left, cursorY, contentClipRect.right, cursorY + headerH),
+                        members.size
+                    )
+                )
+                cursorY += headerH + gap
+                for (i in members.indices) {
+                    val c = i % cols
+                    val rowTop = cursorY + (i / cols) * (cardH + gap)
+                    val left = contentClipRect.left + c * (cardW + gap)
+                    puzzleSlots.add(PuzzleCardSlot(members[i], RectF(left, rowTop, left + cardW, rowTop + cardH)))
+                }
+                val rows = ceil(members.size.toDouble() / cols).toInt()
+                cursorY += rows * cardH + max(0, rows - 1) * gap + gap
             }
-            val rows = ceil(puzzles.size.toDouble() / cols).toInt()
-            val totalH = rows * cardH + max(0, rows - 1) * gap
+            val totalH = (cursorY - gap) - contentClipRect.top
             maxScrollY = max(0f, totalH - contentClipRect.height())
         } else {
             val finishes = FinishMaterial.values()
@@ -420,7 +501,7 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         canvas.drawLine(cx + arm, cy - arm, cx - arm, cy + arm, iconStrokePaint)
 
         // Tab 0 & Tab 1
-        drawTab(canvas, tab0Rect, "12 Jenis Rubik", activeTab == 0, GlassTheme.ACCENT_CYAN)
+        drawTab(canvas, tab0Rect, "22 Jenis Rubik", activeTab == 0, GlassTheme.ACCENT_CYAN)
         drawTab(canvas, tab1Rect, "6 Material PBR", activeTab == 1, GlassTheme.ACCENT_AMBER)
 
         // Konten kartu
@@ -450,6 +531,64 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         canvas.drawText(label, rect.centerX(), ty, tabPaint)
     }
 
+    private fun tierColor(tier: PuzzleTier): Int = when (tier) {
+        PuzzleTier.EASIEST -> 0xFF86EFAC.toInt()     // hijau muda
+        PuzzleTier.EASY -> 0xFF5EEAD4.toInt()        // mint
+        PuzzleTier.MODERATE -> 0xFFFDE047.toInt()    // kuning
+        PuzzleTier.MEDIUM_HARD -> 0xFFFDBA74.toInt() // oranye muda
+        PuzzleTier.VERY_HARD -> 0xFFF97316.toInt()   // oranye tua
+        PuzzleTier.HARDEST -> 0xFFFB7185.toInt()     // merah lembut
+    }
+
+    private fun tierLabel(tier: PuzzleTier): String = when (tier) {
+        PuzzleTier.EASIEST -> "Easiest"
+        PuzzleTier.EASY -> "Easy"
+        PuzzleTier.MODERATE -> "Moderate"
+        PuzzleTier.MEDIUM_HARD -> "Medium Hard"
+        PuzzleTier.VERY_HARD -> "Very Hard"
+        PuzzleTier.HARDEST -> "Hardest"
+    }
+
+    private fun drawTierHeaders(canvas: Canvas) {
+        val padX = GlassTheme.dp(context, 10f)
+        val badgeH = GlassTheme.dp(context, 22f)
+        for (slot in headerSlots) {
+            val top = slot.rect.top - scrollOffsetY
+            val bottom = slot.rect.bottom - scrollOffsetY
+            if (bottom < contentClipRect.top || top > contentClipRect.bottom) continue
+
+            val color = tierColor(slot.tier)
+            val label = tierLabel(slot.tier)
+            val cy = (top + bottom) * 0.5f
+            val badgeW = tierBadgePaint.measureText(label) + padX * 2f
+            chipRect.set(slot.rect.left, cy - badgeH * 0.5f, slot.rect.left + badgeW, cy + badgeH * 0.5f)
+            GlassTheme.drawGlassChip(canvas, chipRect, color, filled = true)
+            tierBadgePaint.color = color
+            canvas.drawText(
+                label,
+                chipRect.centerX(),
+                chipRect.centerY() - (tierBadgePaint.descent() + tierBadgePaint.ascent()) * 0.5f,
+                tierBadgePaint
+            )
+
+            val countText = "${slot.count} puzzle"
+            val countW = tierCountPaint.measureText(countText)
+            canvas.drawText(
+                countText,
+                slot.rect.right - GlassTheme.dp(context, 2f),
+                cy - (tierCountPaint.descent() + tierCountPaint.ascent()) * 0.5f,
+                tierCountPaint
+            )
+
+            val lineL = chipRect.right + GlassTheme.dp(context, 8f)
+            val lineR = slot.rect.right - countW - GlassTheme.dp(context, 10f)
+            if (lineR > lineL) {
+                tierLinePaint.color = GlassTheme.withAlpha(color, 0.35f)
+                canvas.drawLine(lineL, cy, lineR, cy, tierLinePaint)
+            }
+        }
+    }
+
     private fun difficultyLabel(stars: Int): String = when (stars.coerceIn(1, 5)) {
         1 -> "Pemula"
         2 -> "Mudah"
@@ -468,6 +607,8 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
         val corner = GlassTheme.dp(context, 15f)
         val pad = GlassTheme.dp(context, 10f)
         val iconSize = GlassTheme.dp(context, 40f)
+
+        drawTierHeaders(canvas)
 
         for (slot in puzzleSlots) {
             cardRect.set(
@@ -599,6 +740,16 @@ class PuzzleSelectorSheet @JvmOverloads constructor(
             PuzzleType.MASTERMORPHIX -> drawPyraminxIcon(canvas, cx, cy, radius, curved = true)
             PuzzleType.SKEWB -> drawSkewbIcon(canvas, cx, cy, radius)
             PuzzleType.MEGAMINX -> drawMegaminxIcon(canvas, cx, cy, radius)
+            PuzzleType.PUZZLE_1X1 -> drawIsometricCubeIcon(canvas, cx, cy, radius, 1, false)
+            PuzzleType.PUZZLE_2X2X1 -> drawIsometricCubeIcon(canvas, cx, cy, radius, 2, false)
+            PuzzleType.IVY_CUBE -> drawIsometricCubeIcon(canvas, cx, cy, radius, 2, true)
+            PuzzleType.REDI_CUBE,
+            PuzzleType.FISHER_CUBE,
+            PuzzleType.GHOST_CUBE -> drawIsometricCubeIcon(canvas, cx, cy, radius, 3, true)
+            PuzzleType.SQUARE_1 -> drawSkewbIcon(canvas, cx, cy, radius)
+            PuzzleType.PUZZLE_7X7 -> drawIsometricCubeIcon(canvas, cx, cy, radius, 5, false)
+            PuzzleType.GIGAMINX,
+            PuzzleType.PETAMINX -> drawMegaminxIcon(canvas, cx, cy, radius)
         }
     }
 

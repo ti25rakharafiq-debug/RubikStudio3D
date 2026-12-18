@@ -31,7 +31,17 @@ enum class PuzzleType(
     PYRAMINX("pyraminx", "Pyraminx Segitiga", "Tetrahedron 4 Sumbu Putar", PuzzleFamily.POLYHEDRAL, 3, ShapeWarp.NONE, 2),
     MASTERMORPHIX("mastermorphix", "Mastermorphix", "Piramida Lengkung 4 Warna", PuzzleFamily.POLYHEDRAL, 3, ShapeWarp.NONE, 4),
     SKEWB("skewb", "Skewb", "Putaran Diagonal Sumbu Sudut", PuzzleFamily.POLYHEDRAL, 2, ShapeWarp.NONE, 2),
-    MEGAMINX("megaminx", "Megaminx 12-Sisi", "Dodecahedron 12 Permata", PuzzleFamily.POLYHEDRAL, 3, ShapeWarp.NONE, 5);
+    MEGAMINX("megaminx", "Megaminx 12-Sisi", "Dodecahedron 12 Permata", PuzzleFamily.POLYHEDRAL, 3, ShapeWarp.NONE, 5),
+    PUZZLE_1X1("puzzle_1x1", "1x1x1", "Kubus Tunggal 6 Sisi", PuzzleFamily.CUBIC, 1, ShapeWarp.NONE, 1),
+    PUZZLE_2X2X1("puzzle_2x2x1", "2x2x1", "Menara Pipih 4 Keping", PuzzleFamily.CUBIC, 2, ShapeWarp.NONE, 1),
+    IVY_CUBE("ivy_cube", "Ivy Cube", "Putaran Sudut 4 Kelopak", PuzzleFamily.CUBIC_MOD, 2, ShapeWarp.NONE, 1),
+    REDI_CUBE("redi_cube", "Redi Cube", "Putaran Sudut Bentuk Kelopak", PuzzleFamily.CUBIC_MOD, 3, ShapeWarp.NONE, 2),
+    FISHER_CUBE("fisher_cube", "Fisher Cube", "Mod 3x3 Putaran Sudut", PuzzleFamily.CUBIC_MOD, 3, ShapeWarp.NONE, 3),
+    SQUARE_1("square_1", "Square-1", "Dua Lapis Bentuk Berubah", PuzzleFamily.CUBIC_MOD, 3, ShapeWarp.NONE, 5),
+    GIGAMINX("gigaminx", "Gigaminx", "Megaminx 5 Lapis", PuzzleFamily.POLYHEDRAL, 5, ShapeWarp.NONE, 5),
+    PUZZLE_7X7("puzzle_7x7", "7x7x7", "Kubus 7 Lapisan", PuzzleFamily.CUBIC, 7, ShapeWarp.NONE, 5),
+    GHOST_CUBE("ghost_cube", "Ghost Cube", "Mod 3x3 Keping Tak Seragam", PuzzleFamily.CUBIC_MOD, 3, ShapeWarp.NONE, 5),
+    PETAMINX("petaminx", "Petaminx", "Megaminx 7 Lapis", PuzzleFamily.POLYHEDRAL, 7, ShapeWarp.NONE, 5);
 
     val isCubicGrid: Boolean
         get() = family == PuzzleFamily.CUBIC || family == PuzzleFamily.CUBIC_MOD
@@ -221,6 +231,16 @@ object PuzzleCatalog {
         PuzzleType.MASTERMORPHIX -> PuzzleGeometrySpec(3.0f, 1.0f, 0.040f, 0.16f, 3)
         PuzzleType.SKEWB -> PuzzleGeometrySpec(3.0f, 1.5f, 0.040f, 0.08f, 2)
         PuzzleType.MEGAMINX -> PuzzleGeometrySpec(2.4f, 0.8f, 0.035f, 0.10f, 3)
+        PuzzleType.PUZZLE_1X1 -> PuzzleGeometrySpec(2.0f, 2.0f, 0.030f, 0.12f, 1)
+        PuzzleType.PUZZLE_2X2X1 -> PuzzleGeometrySpec(2.0f, 1.0f, 0.045f, 0.12f, 2)
+        PuzzleType.IVY_CUBE -> PuzzleGeometrySpec(2.0f, 1.0f, 0.045f, 0.12f, 2)
+        PuzzleType.REDI_CUBE -> PuzzleGeometrySpec(3.0f, 1.0f, 0.040f, 0.10f, 3)
+        PuzzleType.FISHER_CUBE -> PuzzleGeometrySpec(3.0f, 1.0f, 0.040f, 0.10f, 3)
+        PuzzleType.SQUARE_1 -> PuzzleGeometrySpec(3.0f, 1.0f, 0.035f, 0.08f, 3)
+        PuzzleType.GIGAMINX -> PuzzleGeometrySpec(3.0f, 0.6f, 0.030f, 0.09f, 5)
+        PuzzleType.PUZZLE_7X7 -> PuzzleGeometrySpec(7.0f, 1.0f, 0.026f, 0.07f, 7)
+        PuzzleType.GHOST_CUBE -> PuzzleGeometrySpec(3.0f, 1.0f, 0.040f, 0.12f, 3)
+        PuzzleType.PETAMINX -> PuzzleGeometrySpec(3.4f, 0.486f, 0.026f, 0.08f, 7)
     }
 
     /** Radius bola pembatas saat puzzle diacak penuh (termasuk margin keamanan). */
@@ -239,6 +259,16 @@ object PuzzleCatalog {
             PuzzleType.MASTERMORPHIX,
             PuzzleType.SKEWB -> cubeCornerRadius(geo.edgeLength) * BOUNDING_SAFETY
             PuzzleType.MEGAMINX -> dodecaCircumRadius(geo.edgeLength) * BOUNDING_SAFETY
+            PuzzleType.PUZZLE_1X1,
+            PuzzleType.PUZZLE_2X2X1,
+            PuzzleType.IVY_CUBE,
+            PuzzleType.REDI_CUBE,
+            PuzzleType.FISHER_CUBE,
+            PuzzleType.SQUARE_1,
+            PuzzleType.PUZZLE_7X7 -> cubeCornerRadius(geo.edgeLength) * BOUNDING_SAFETY
+            PuzzleType.GHOST_CUBE -> cubeCornerRadius(geo.edgeLength) * 1.12f * BOUNDING_SAFETY
+            PuzzleType.GIGAMINX,
+            PuzzleType.PETAMINX -> dodecaCircumRadius(geo.edgeLength) * BOUNDING_SAFETY
         }
     }
 
@@ -259,6 +289,16 @@ object PuzzleCatalog {
         PuzzleType.MASTERMORPHIX -> 3.50f
         PuzzleType.SKEWB -> 3.50f
         PuzzleType.MEGAMINX -> 3.60f
+        PuzzleType.PUZZLE_1X1 -> 3.50f
+        PuzzleType.PUZZLE_2X2X1 -> 3.50f
+        PuzzleType.IVY_CUBE -> 3.50f
+        PuzzleType.REDI_CUBE -> 3.55f
+        PuzzleType.FISHER_CUBE -> 3.55f
+        PuzzleType.SQUARE_1 -> 3.55f
+        PuzzleType.GIGAMINX -> 3.60f
+        PuzzleType.PUZZLE_7X7 -> 3.70f
+        PuzzleType.GHOST_CUBE -> 3.70f
+        PuzzleType.PETAMINX -> 3.65f
     }
 
     private val framingCache: Map<PuzzleType, CameraFramingSpec> by lazy {
@@ -290,6 +330,60 @@ object PuzzleCatalog {
         return framing.clampDistance(framing.boundingRadius / (fill * sin(half)))
     }
 
+    /** Peta 22 puzzle ke 6 tier Daftar Kesulitan. */
+    fun getTier(type: PuzzleType): PuzzleTier = when (type) {
+        PuzzleType.PUZZLE_1X1,
+        PuzzleType.PUZZLE_2X2X1,
+        PuzzleType.IVY_CUBE -> PuzzleTier.EASIEST
+        PuzzleType.CUBE_2X2,
+        PuzzleType.PYRAMINX,
+        PuzzleType.REDI_CUBE,
+        PuzzleType.SPHERE_3X3 -> PuzzleTier.EASY
+        PuzzleType.CUBE_3X3,
+        PuzzleType.SKEWB,
+        PuzzleType.FISHER_CUBE,
+        PuzzleType.WINDMILL_3X3 -> PuzzleTier.MODERATE
+        PuzzleType.CUBE_4X4,
+        PuzzleType.MEGAMINX,
+        PuzzleType.MIRROR_3X3,
+        PuzzleType.MASTERMORPHIX -> PuzzleTier.MEDIUM_HARD
+        PuzzleType.CUBE_5X5,
+        PuzzleType.CUBE_6X6,
+        PuzzleType.SQUARE_1,
+        PuzzleType.GIGAMINX -> PuzzleTier.VERY_HARD
+        PuzzleType.PUZZLE_7X7,
+        PuzzleType.GHOST_CUBE,
+        PuzzleType.PETAMINX -> PuzzleTier.HARDEST
+    }
+
+    private val tierMap: Map<PuzzleTier, List<PuzzleType>> by lazy {
+        PuzzleTier.values().associateWith { t -> allTypes.filter { getTier(it) == t } }
+    }
+
+    /** Daftar puzzle dalam [tier] (urutan deklarasi enum, di-cache). */
+    fun typesInTier(tier: PuzzleTier): List<PuzzleType> = tierMap.getValue(tier)
+
+    /** Jumlah langkah acak yang memadai untuk tiap puzzle. */
+    fun recommendedScrambleSteps(type: PuzzleType): Int = when (type) {
+        PuzzleType.PUZZLE_1X1 -> 6
+        PuzzleType.PUZZLE_2X2X1 -> 12
+        PuzzleType.IVY_CUBE -> 12
+        PuzzleType.REDI_CUBE -> 18
+        PuzzleType.FISHER_CUBE, PuzzleType.GHOST_CUBE -> 25
+        PuzzleType.SQUARE_1 -> 20
+        PuzzleType.PUZZLE_7X7 -> 80
+        PuzzleType.GIGAMINX -> 60
+        PuzzleType.PETAMINX -> 80
+        PuzzleType.CUBE_2X2 -> 14
+        PuzzleType.CUBE_3X3, PuzzleType.MIRROR_3X3, PuzzleType.WINDMILL_3X3, PuzzleType.SPHERE_3X3 -> 25
+        PuzzleType.CUBE_4X4 -> 40
+        PuzzleType.CUBE_5X5 -> 50
+        PuzzleType.CUBE_6X6 -> 60
+        PuzzleType.PYRAMINX, PuzzleType.SKEWB -> 18
+        PuzzleType.MASTERMORPHIX -> 20
+        PuzzleType.MEGAMINX -> 50
+    }
+
     /** Finish bawaan: Mirror Blocks = titanium cermin monokrom, lainnya Crystal Glass. */
     fun defaultFinish(type: PuzzleType): FinishMaterial = when (type) {
         PuzzleType.MIRROR_3X3 -> MirrorBlocksSpec.DEFAULT_FINISH
@@ -303,7 +397,7 @@ object PuzzleCatalog {
     fun validate(): List<String> {
         val problems = ArrayList<String>()
         val types = PuzzleType.values()
-        if (types.size != 12) problems.add("Jumlah PuzzleType ${types.size} != 12")
+        if (types.size != 22) problems.add("Jumlah PuzzleType ${types.size} != 22")
         if (types.map { it.id }.toSet().size != types.size) problems.add("id PuzzleType tidak unik")
         for (t in types) {
             val f = getCameraFraming(t)

@@ -77,7 +77,9 @@ data class CubieRenderData(
     val orientation: Quat,
     val scale: Vec3,
     val faceColors: List<FaceColor>,
-    val isActiveSlice: Boolean
+    val isActiveSlice: Boolean,
+    /** Kunci mesh khusus (mis. "SMOD_..." / "MEGA_..."); null = pakai [meshKey]. */
+    val customMeshKey: String? = null
 )
 
 data class ActiveTurnAnim(
@@ -99,6 +101,26 @@ data class PuzzleStateSnapshot(
     val canUndo: Boolean,
     val canRedo: Boolean,
     val lastMoveLabel: String
+)
+
+/** Tier Daftar Kesulitan (6 tingkat) untuk pengelompokan puzzle di selector. */
+enum class PuzzleTier { EASIEST, EASY, MODERATE, MEDIUM_HARD, VERY_HARD, HARDEST }
+
+/** Snapshot RINGAN untuk HUD (tanpa daftar cubie), aman dipanggil tiap frame. */
+data class HudSnapshot(
+    val elapsedMs: Long,
+    val moveCount: Int,
+    val isSolved: Boolean,
+    val canUndo: Boolean,
+    val canRedo: Boolean,
+    val lastMoveLabel: String?,
+    val isScrambling: Boolean,
+    val isAnimating: Boolean,
+    val recommendedScrambleSteps: Int,
+    val activePuzzleType: PuzzleType = PuzzleType.CUBE_3X3,
+    val finish: FinishMaterial = FinishMaterial.CRYSTAL_GLASS,
+    val isInspecting: Boolean = false,
+    val inspectionRemainingSec: Int = 0
 )
 
 interface PuzzleEngine {

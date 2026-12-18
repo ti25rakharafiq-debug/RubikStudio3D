@@ -55,9 +55,13 @@ class NotationKeypadView @JvmOverloads constructor(
     private val utilitySlots = ArrayList<UtilitySlot>()
     private val moveHistoryTape = ArrayList<String>()
 
+    private val tapeMax = 16
+
     private var cachedPuzzleType: PuzzleType? = null
     private var cachedMoves: List<MoveCommand> = emptyList()
-    private var lastRecordedMoveLabel: String = ""
+
+    /** moveCount pada sinkronisasi terakhir; dipakai untuk membedakan gerak baru, Undo, dan Redo. */
+    private var prevMoveCount = 0
 
     private var canUndo = false
     private var canRedo = false
@@ -112,22 +116,53 @@ class NotationKeypadView @JvmOverloads constructor(
         syncWithSnapshot(ctrl.getSnapshot())
     }
 
+    /** Pastikan elemen terakhir pita sama dengan label teratas tumpukan undo (self-heal). */
+    private fun healTapeTail(label: String, allowHintPop: Boolean) {
+        if (label.isEmpty()) return
+        if (moveHistoryTape.isEmpty()) {
+            moveHistoryTape.add(label)
+            return
+        }
+        val lastIdx = moveHistoryTape.lastIndex
+        if (moveHistoryTape[lastIdx] == label) return
+        if (allowHintPop && lastIdx >= 1 && moveHistoryTape[lastIdx - 1] == label) {
+            // Hint: langkah terakhir dibatalkan tanpa mengubah moveCount.
+            moveHistoryTape.removeAt(lastIdx)
+        } else {
+            moveHistoryTape[lastIdx] = label
+        }
+    }
+
     fun syncWithSnapshot(snapshot: PuzzleStateSnapshot) {
         canUndo = snapshot.canUndo
         canRedo = snapshot.canRedo
 
-        if (snapshot.moveCount == 0 && snapshot.lastMoveLabel.isEmpty()) {
-            moveHistoryTape.clear()
-            lastRecordedMoveLabel = ""
-        } else if (snapshot.lastMoveLabel.isNotEmpty() && snapshot.lastMoveLabel != lastRecordedMoveLabel) {
-            lastRecordedMoveLabel = snapshot.lastMoveLabel
-            moveHistoryTape.add(snapshot.lastMoveLabel)
-            if (moveHistoryTape.size > 16) {
-                moveHistoryTape.removeAt(0)
-            }
-        }
+        val label: String = snapshot.lastMoveLabel
+        val count = snapshot.moveCount
+        val puzzleChanged = cachedPuzzleType != snapshot.puzzleType
 
-        if (cachedPuzzleType != snapshot.puzzleType) {
+        if (puzzleChanged || count <= 0) {
+            // Ganti puzzle / reset / acak baru -> pita bersih.
+            moveHistoryTape.clear()
+            if (count > 0 && label.isNotEmpty()) moveHistoryTape.add(label)
+        } else if (count > prevMoveCount) {
+            // Gerakan baru atau Redo -> tambahkan label.
+            val added = count - prevMoveCount
+            val fillers = min(added - 1, tapeMax - 1)
+            for (i in 0 until fillers) moveHistoryTape.add("·")
+            moveHistoryTape.add(if (label.isNotEmpty()) label else "·")
+        } else if (count < prevMoveCount) {
+            // Undo -> buang sejumlah selisih dari ujung pita (bukan menambah label lama).
+            val pops = min(prevMoveCount - count, moveHistoryTape.size)
+            for (i in 0 until pops) moveHistoryTape.removeAt(moveHistoryTape.lastIndex)
+            healTapeTail(label, false)
+        } else {
+            healTapeTail(label, true)
+        }
+        while (moveHistoryTape.size > tapeMax) moveHistoryTape.removeAt(0)
+        prevMoveCount = max(0, count)
+
+        if (puzzleChanged) {
             cachedPuzzleType = snapshot.puzzleType
             cachedMoves = controller?.getAvailableMoves().orEmpty()
             scrollOffsetY = 0f
@@ -212,8 +247,16 @@ class NotationKeypadView @JvmOverloads constructor(
         }
     }
 
+    /** Sudut putar nominal puzzle aktif; dipakai bila MoveCommand tidak membawa sudut. */
+    private fun nominalDeg(): Int = when (cachedPuzzleType) {
+        PuzzleType.PYRAMINX, PuzzleType.MASTERMORPHIX, PuzzleType.SKEWB -> 120
+        PuzzleType.MEGAMINX -> 72
+        else -> 90
+    }
+
     private fun formatTurnBadge(move: MoveCommand): String {
-        val deg = abs(Math.toDegrees(move.angleRad.toDouble())).roundToInt()
+        val raw = abs(Math.toDegrees(move.angleRad.toDouble())).roundToInt()
+        val deg = if (raw == 0) nominalDeg() else raw
         return when {
             move.label.endsWith("2") || deg >= 175 -> "180°"
             move.label.endsWith("'") -> "CCW $deg°"
@@ -441,13 +484,9 @@ class NotationKeypadView @JvmOverloads constructor(
                     } else if (pressedKeyIndex in keySlots.indices) {
                         val hitIdx = hitTestKey(x, y + scrollOffsetY)
                         if (hitIdx == pressedKeyIndex) {
-                            val move = keySlots[hitIdx].move
-                            ctrl.enqueueMove(move)
-                            if (lastRecordedMoveLabel != move.label) {
-                                lastRecordedMoveLabel = move.label
-                                moveHistoryTape.add(move.label)
-                                if (moveHistoryTape.size > 16) moveHistoryTape.removeAt(0)
-                            }
+                            // Pita diperbarui dari snapshot (setelah animasi selesai), bukan di sini,
+                            // agar tidak terjadi penambahan ganda dan Undo/Redo tetap sinkron.
+                            ctrl.enqueueMove(keySlots[hitIdx].move)
                         }
                     }
                 }

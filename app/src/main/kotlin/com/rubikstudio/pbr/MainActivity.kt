@@ -2,10 +2,10 @@ package com.rubikstudio.pbr
 
 import android.app.Activity
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
-import android.view.InputDevice
-import android.view.MotionEvent
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.widget.FrameLayout
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -17,7 +17,6 @@ import com.rubikstudio.pbr.system.SaveStatsRepository
 import com.rubikstudio.pbr.system.TactileAudioEngine
 import com.rubikstudio.pbr.system.TutorialDialogView
 import com.rubikstudio.pbr.ui.HudOverlayView
-import java.lang.reflect.Method
 
 class MainActivity : Activity() {
 
@@ -31,10 +30,8 @@ class MainActivity : Activity() {
     private lateinit var statsRepo: SaveStatsRepository
     private lateinit var tutorialDialog: TutorialDialogView
 
-    // Zoom ke renderer dipanggil lewat refleksi (zoomIn()/zoomOut() tanpa argumen) agar kompilasi
-    // tetap aman walau Akun 3 belum/akan menambahkannya. Bila tidak ada, dipakai gestur cubit sintetis.
-    private val zoomInMethod: Method? by lazy { findRendererMethod("zoomIn") }
-    private val zoomOutMethod: Method? by lazy { findRendererMethod("zoomOut") }
+    // Disimpan sebagai Any? agar kelas API 33 tidak dirujuk pada field di perangkat lama.
+    private var backInvokedCallback: Any? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,22 +47,17 @@ class MainActivity : Activity() {
         audioEngine = TactileAudioEngine()
         hapticController = HapticFeedbackController(this)
 
+        restoreLastSession()
+
         val initialAudio = statsRepo.isAudioEnabled()
         audioEngine.enabled = initialAudio
         hapticController.enabled = initialAudio
 
         renderer = RubiksGLRenderer(puzzleController)
-        glSurfaceView = object : GLSurfaceView(this) {
-            override fun onTouchEvent(event: MotionEvent): Boolean {
-                return renderer.onTouchEvent(event) || super.onTouchEvent(event)
-            }
-        }.apply {
-            setEGLContextClientVersion(3)
-            setEGLConfigChooser(8, 8, 8, 8, 24, 8)
-            setRenderer(renderer)
-            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-            preserveEGLContextOnPause = true
-        }
+        glSurfaceView = GLSurfaceView(this)
+        // attachTo: ES3 + MsaaConfigChooser(4) + renderer + RENDERMODE_CONTINUOUSLY + touch listener.
+        renderer.attachTo(glSurfaceView)
+        glSurfaceView.preserveEGLContextOnPause = true
 
         tutorialDialog = TutorialDialogView(this, statsRepo)
 
@@ -75,10 +67,10 @@ class MainActivity : Activity() {
                 renderer.resetCamera()
             }
             onZoomIn = {
-                zoomCamera(true)
+                renderer.zoomIn()
             }
             onZoomOut = {
-                zoomCamera(false)
+                renderer.zoomOut()
             }
             onToggleAudio = {
                 val nextState = !isAudioEnabled
@@ -123,107 +115,54 @@ class MainActivity : Activity() {
         }
 
         setContentView(rootContainer)
+        registerBackHandler()
         if (!statsRepo.isFirstLaunchTutorialDone()) {
             tutorialDialog.show(rootContainer)
         }
     }
 
-    private fun findRendererMethod(name: String): Method? = try {
-        renderer.javaClass.getMethod(name)
-    } catch (_: Throwable) {
-        null
+    /** Pulihkan sesi terakhir; bila data rusak, minimal pulihkan tipe puzzle & finish. */
+    private fun restoreLastSession() {
+        try {
+            val session = statsRepo.loadLastSession() ?: return
+            val ok = puzzleController.importSaveData(session.serializedState)
+            if (!ok) {
+                puzzleController.selectPuzzle(session.puzzleType)
+                puzzleController.selectFinish(session.finish)
+            }
+        } catch (_: Throwable) {
+            // sesi rusak diabaikan; mulai dari keadaan awal
+        }
     }
 
-    /** Satu langkah zoom halus. Aman dipanggil kapan saja (no-op sebelum renderer siap). */
-    private fun zoomCamera(zoomIn: Boolean) {
-        if (!::renderer.isInitialized || !::glSurfaceView.isInitialized) return
-        val method = if (zoomIn) zoomInMethod else zoomOutMethod
-        if (method != null) {
-            try {
-                method.invoke(renderer)
-                return
-            } catch (_: Throwable) {
-                // lanjut ke fallback gestur cubit
-            }
-        }
-        dispatchSyntheticPinch(zoomIn)
-    }
-
-    /**
-     * Fallback: menyuntikkan gestur cubit 2 jari singkat ke GLSurfaceView (lewat jalur sentuhan renderer yang sama
-     * dengan cubitan asli). zoomIn = jari merenggang, zoomOut = jari merapat.
-     */
-    private fun dispatchSyntheticPinch(zoomIn: Boolean) {
-        val w = glSurfaceView.width.toFloat()
-        val h = glSurfaceView.height.toFloat()
-        if (w <= 0f || h <= 0f) return
-
-        val cx = w * 0.5f
-        val cy = h * 0.5f
-        val near = w * 0.16f
-        val far = near * 1.18f
-        val startHalf = if (zoomIn) near else far
-        val endHalf = if (zoomIn) far else near
-
-        val props = arrayOf(
-            MotionEvent.PointerProperties().apply {
-                id = 0
-                toolType = MotionEvent.TOOL_TYPE_FINGER
-            },
-            MotionEvent.PointerProperties().apply {
-                id = 1
-                toolType = MotionEvent.TOOL_TYPE_FINGER
-            }
-        )
-
-        val downTime = SystemClock.uptimeMillis()
-
-        fun send(action: Int, count: Int, half: Float, time: Long) {
-            val coords = arrayOf(
-                MotionEvent.PointerCoords().apply {
-                    x = cx - half
-                    y = cy
-                    pressure = 1f
-                    size = 1f
-                },
-                MotionEvent.PointerCoords().apply {
-                    x = cx + half
-                    y = cy
-                    pressure = 1f
-                    size = 1f
-                }
-            )
-            val ev = MotionEvent.obtain(
-                downTime, time, action, count, props, coords,
-                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
-            )
-            try {
-                glSurfaceView.dispatchTouchEvent(ev)
-            } finally {
-                ev.recycle()
-            }
-        }
-
-        val pointerIndexShift = MotionEvent.ACTION_POINTER_INDEX_SHIFT
-        send(MotionEvent.ACTION_DOWN, 1, startHalf, downTime)
-        send(MotionEvent.ACTION_POINTER_DOWN or (1 shl pointerIndexShift), 2, startHalf, downTime + 8L)
-        val steps = 4
-        for (s in 1..steps) {
-            val half = startHalf + (endHalf - startHalf) * s / steps
-            send(MotionEvent.ACTION_MOVE, 2, half, downTime + 8L + s * 8L)
-        }
-        send(MotionEvent.ACTION_POINTER_UP or (1 shl pointerIndexShift), 2, endHalf, downTime + 48L)
-        send(MotionEvent.ACTION_UP, 1, endHalf, downTime + 56L)
-    }
-
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
+    /** True bila back sudah dikonsumsi oleh dialog tutorial atau HUD. */
+    private fun consumeBack(): Boolean {
         if (::tutorialDialog.isInitialized && tutorialDialog.parent != null && tutorialDialog.handleBackPress()) {
-            return
+            return true
         }
         if (::hudOverlay.isInitialized && hudOverlay.handleBackPress()) {
-            return
+            return true
         }
+        return false
+    }
+
+    /** API 33+: OnBackInvokedCallback (predictive back, targetSdk 34). Di bawahnya lewat onBackPressed. */
+    private fun registerBackHandler() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val cb = OnBackInvokedCallback {
+                if (!consumeBack()) finish()
+            }
+            backInvokedCallback = cb
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        if (consumeBack()) return
         super.onBackPressed()
     }
 
@@ -246,6 +185,16 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val cb = backInvokedCallback
+            if (cb is OnBackInvokedCallback) {
+                try {
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+                } catch (_: Throwable) {
+                }
+            }
+            backInvokedCallback = null
+        }
         audioEngine.release()
         super.onDestroy()
     }

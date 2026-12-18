@@ -4,7 +4,11 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.view.MotionEvent
+import com.rubikstudio.pbr.core.CameraFramingSpec
 import com.rubikstudio.pbr.core.CubieRenderData
+import com.rubikstudio.pbr.core.PuzzleCatalog
+import com.rubikstudio.pbr.core.PuzzleType
+import com.rubikstudio.pbr.core.Quat
 import com.rubikstudio.pbr.core.Vec3
 import com.rubikstudio.pbr.engine.PuzzleController
 import java.nio.ByteBuffer
@@ -16,10 +20,8 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.egl.EGLDisplay
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
-import kotlin.math.acos
 import kotlin.math.atan
 import kotlin.math.atan2
-import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
@@ -38,7 +40,11 @@ private object ContractAdapter {
     @Volatile var puzzleName: String = ""
         private set
 
+    @Volatile var puzzleType: PuzzleType? = null
+        private set
+
     private fun isBox(c: CubieRenderData): Boolean {
+        if (c.customMeshKey != null) return false
         val s = c.scale
         return c.meshKey == "CUBE_BEVEL" && maxOf(s.x, s.y, s.z) - minOf(s.x, s.y, s.z) > 0.02f
     }
@@ -47,15 +53,22 @@ private object ContractAdapter {
         val snap = controller.getSnapshot()
         cachedFinishName = snap.finish.name
         puzzleName = snap.puzzleType.name
+        puzzleType = snap.puzzleType
         return snap.cubies
     }
 
     fun id(c: CubieRenderData): Int = c.id
-    fun meshKey(c: CubieRenderData): String = if (isBox(c)) {
-        "BOX_BEVEL_" + listOf(c.scale.x, c.scale.y, c.scale.z).joinToString("_") { Math.round(it * 100f).toString() }
-    } else c.meshKey
 
-    fun model(c: CubieRenderData): FloatArray {
+    /** customMeshKey (Contract v2.1) didahulukan sebelum jalur mesh bawaan. */
+    fun meshKey(c: CubieRenderData): String {
+        val custom = c.customMeshKey
+        if (custom != null) return custom
+        return if (isBox(c)) {
+            "BOX_BEVEL_" + listOf(c.scale.x, c.scale.y, c.scale.z).joinToString("_") { Math.round(it * 100f).toString() }
+        } else c.meshKey
+    }
+
+    fun modelInto(c: CubieRenderData, out: FloatArray) {
         val x = c.orientation.x
         val y = c.orientation.y
         val z = c.orientation.z
@@ -70,28 +83,33 @@ private object ContractAdapter {
         val wy = w * y
         val wz = w * z
 
-        val r00 = 1f - 2f * (yy + zz)
-        val r01 = 2f * (xy + wz)
-        val r02 = 2f * (xz - wy)
+        val box = isBox(c)
+        val sx = if (box) 1f else c.scale.x
+        val sy = if (box) 1f else c.scale.y
+        val sz = if (box) 1f else c.scale.z
 
-        val r10 = 2f * (xy - wz)
-        val r11 = 1f - 2f * (xx + zz)
-        val r12 = 2f * (yz + wx)
+        out[0] = (1f - 2f * (yy + zz)) * sx
+        out[1] = 2f * (xy + wz) * sx
+        out[2] = 2f * (xz - wy) * sx
+        out[3] = 0f
+        out[4] = 2f * (xy - wz) * sy
+        out[5] = (1f - 2f * (xx + zz)) * sy
+        out[6] = 2f * (yz + wx) * sy
+        out[7] = 0f
+        out[8] = 2f * (xz + wy) * sz
+        out[9] = 2f * (yz - wx) * sz
+        out[10] = (1f - 2f * (xx + yy)) * sz
+        out[11] = 0f
+        out[12] = c.position.x
+        out[13] = c.position.y
+        out[14] = c.position.z
+        out[15] = 1f
+    }
 
-        val r20 = 2f * (xz + wy)
-        val r21 = 2f * (yz - wx)
-        val r22 = 1f - 2f * (xx + yy)
-
-        val sx = if (isBox(c)) 1f else c.scale.x
-        val sy = if (isBox(c)) 1f else c.scale.y
-        val sz = if (isBox(c)) 1f else c.scale.z
-
-        return floatArrayOf(
-            r00 * sx, r01 * sx, r02 * sx, 0f,
-            r10 * sy, r11 * sy, r12 * sy, 0f,
-            r20 * sz, r21 * sz, r22 * sz, 0f,
-            c.position.x, c.position.y, c.position.z, 1f
-        )
+    fun model(c: CubieRenderData): FloatArray {
+        val m = FloatArray(16)
+        modelInto(c, m)
+        return m
     }
 
     fun finishName(c: CubieRenderData): String = cachedFinishName
@@ -111,54 +129,6 @@ private fun wrapAngle(a: Float): Float {
     if (r > PIF) r -= TWO_PIF
     if (r < -PIF) r += TWO_PIF
     return r
-}
-
-/** Quaternion (x, y, z, w) ringan untuk orientasi kamera. */
-private object QuatMath {
-    fun axisAngle(x: Float, y: Float, z: Float, angle: Float): FloatArray {
-        val s = sin(angle / 2f)
-        return floatArrayOf(x * s, y * s, z * s, cos(angle / 2f))
-    }
-    fun mul(a: FloatArray, b: FloatArray) = floatArrayOf(
-        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]
-    )
-    fun normalize(q: FloatArray): FloatArray {
-        val l = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
-        return if (l < 1e-8f) floatArrayOf(0f, 0f, 0f, 1f) else floatArrayOf(q[0] / l, q[1] / l, q[2] / l, q[3] / l)
-    }
-    fun slerp(a: FloatArray, b: FloatArray, t: Float): FloatArray {
-        var d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
-        val bb = b.copyOf()
-        if (d < 0f) { d = -d; for (i in 0 until 4) bb[i] = -bb[i] }
-        if (d > 0.9995f) {
-            return normalize(floatArrayOf(
-                a[0] + (bb[0] - a[0]) * t, a[1] + (bb[1] - a[1]) * t,
-                a[2] + (bb[2] - a[2]) * t, a[3] + (bb[3] - a[3]) * t
-            ))
-        }
-        val th = acos(d)
-        val s = sin(th)
-        val w1 = sin((1f - t) * th) / s
-        val w2 = sin(t * th) / s
-        return normalize(floatArrayOf(
-            a[0] * w1 + bb[0] * w2, a[1] * w1 + bb[1] * w2,
-            a[2] * w1 + bb[2] * w2, a[3] * w1 + bb[3] * w2
-        ))
-    }
-    /** Matriks rotasi 4x4 column-major. */
-    fun toMatrix(q: FloatArray, m: FloatArray) {
-        val x = q[0]; val y = q[1]; val z = q[2]; val w = q[3]
-        val xx = x * x; val yy = y * y; val zz = z * z
-        val xy = x * y; val xz = x * z; val yz = y * z
-        val xw = x * w; val yw = y * w; val zw = z * w
-        m[0] = 1f - 2f * (yy + zz); m[1] = 2f * (xy + zw); m[2] = 2f * (xz - yw); m[3] = 0f
-        m[4] = 2f * (xy - zw); m[5] = 1f - 2f * (xx + zz); m[6] = 2f * (yz + xw); m[7] = 0f
-        m[8] = 2f * (xz + yw); m[9] = 2f * (yz - xw); m[10] = 1f - 2f * (xx + yy); m[11] = 0f
-        m[12] = 0f; m[13] = 0f; m[14] = 0f; m[15] = 1f
-    }
 }
 
 private class GpuMesh(val vao: Int, val indexCount: Int)
@@ -198,29 +168,33 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         const val DEFAULT_ZOOM = 6.4f
         const val SWIPE_THRESHOLD_PX = 18f
         private const val FOV_Y_DEG = 56f
-        private const val MAX_RATIO = 3.8f
         private const val INERTIA_DAMPING = 4.2f
         private const val RESET_DURATION_SEC = 0.55f
         private const val FLOOR_HALF_SIZE = 7.5f
         private const val MAX_ANG_VEL = 11f
         private const val DEFAULT_YAW = -0.65f
         private const val DEFAULT_PITCH = 0.48f
+        private const val RADIUS_SMOOTH_RATE = 6f
     }
 
     /** Tampilkan inti mekanik hitam + cincin emas/krom. */
     @Volatile var showInnerCore: Boolean = true
     @Volatile var coreScale: Float = 1f
 
-    // ---------------- state kamera (dilindungi lock) ----------------
-    // Menggunakan dekomposisi horizon-locked (yaw, pitch, roll) sehingga orbit 1-jari tidak pernah
-    // menumpuk kemiringan sumbu Z (anti-nyerong), sedangkan 2-jari mengontrol zoom + roll + orbit 360°.
+    // ---------------- kamera: kamera TETAP, puzzle diputar lewat quaternion ----------------
+    // Basis kamera aktual diturunkan dari matriks tilt tetap (baseRot). Drag layar diubah menjadi
+    // rotasi dunia: axis = camRight * dy + camUp * dx, lalu LEFT-MULTIPLY ke puzzleQuat.
+    private val defaultQuat: Quat = Quat.fromAxisAngle(Vec3(0f, 1f, 0f), DEFAULT_YAW)
+    private val baseRot: FloatArray = Quat.fromAxisAngle(Vec3(1f, 0f, 0f), DEFAULT_PITCH).toMat4()
+    private val camRight = Vec3(baseRot[0], baseRot[4], baseRot[8])
+    private val camUp = Vec3(baseRot[1], baseRot[5], baseRot[9])
+    private val camFront = Vec3(baseRot[2], baseRot[6], baseRot[10]) // camRight x camUp, menghadap kamera
+
     private val lock = Any()
-    private var yaw = DEFAULT_YAW
-    private var pitch = DEFAULT_PITCH
-    private var roll = 0f
-    private var camQ: FloatArray = composeCamQ(DEFAULT_YAW, DEFAULT_PITCH, 0f)
+    private var puzzleQuat: Quat = defaultQuat
     private var zoom = 1f // rasio jarak terhadap jarak default
     @Volatile private var minRatio = 0.2f
+    @Volatile private var maxRatio = 3.8f
     private var radius = 2.6f
     private var floorR = FLOOR_HALF_SIZE
     private var boundsKey = ""
@@ -228,19 +202,17 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
     private var lastTapTime = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
-    private var velYaw = 0f
-    private var velPitch = 0f
+    private var velX = 0f // rad/detik komponen layar horizontal
+    private var velY = 0f // rad/detik komponen layar vertikal
     private var dragging = false
     private var resetting = false
     private var resetT = 0f
-    private var resetFromYaw = DEFAULT_YAW
-    private var resetFromPitch = DEFAULT_PITCH
-    private var resetFromRoll = 0f
+    private var resetFromQuat: Quat = defaultQuat
     private var resetFromZoom = 1f
     private var viewportW = 1
     private var viewportH = 1
     private val invViewProj = FloatArray(16)
-    private val camRot = FloatArray(16)
+    private val pickInvRot = FloatArray(16) // invers rotasi puzzle (dunia -> ruang engine), dilindungi lock
     private var hasMatrices = false
 
     // ---------------- state GL (hanya GL thread) ----------------
@@ -252,13 +224,18 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
     private val tmpM = FloatArray(16)
     private val mirrorM = FloatArray(16)
     private val modelM = FloatArray(16)
+    private val puzzleRotM = FloatArray(16)
     private val faceColorBuf = FloatArray(48)
     private val noColors = FloatArray(48)
     private var lastFrameNs = 0L
     private var floorY = -1.6f
+    private val engineModels = ArrayList<FloatArray>()
+    private val worldModels = ArrayList<FloatArray>()
+    private val frameKeys = ArrayList<String>()
 
     // ---------------- picking ----------------
     private val meshCache = ConcurrentHashMap<String, MeshData>()
+    private val meshLock = Any()
     @Volatile private var pickList: List<CubieRenderData> = emptyList()
     private val pendingActions = ConcurrentLinkedQueue<Runnable>()
 
@@ -277,11 +254,9 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
     private var pinchLastMidX = 0f
     private var pinchLastMidY = 0f
 
-    private fun composeCamQ(y: Float, p: Float, r: Float): FloatArray {
-        val qYaw = QuatMath.axisAngle(0f, 1f, 0f, y)
-        val qPitch = QuatMath.axisAngle(1f, 0f, 0f, p)
-        val qRoll = QuatMath.axisAngle(0f, 0f, 1f, r)
-        return QuatMath.normalize(QuatMath.mul(qRoll, QuatMath.mul(qPitch, qYaw)))
+    init {
+        Matrix.setIdentityM(puzzleRotM, 0)
+        Matrix.setIdentityM(pickInvRot, 0)
     }
 
     // =====================================================================
@@ -302,7 +277,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         if (factor <= 0f) return
         synchronized(lock) {
             resetting = false
-            zoom = (zoom / factor).coerceIn(minRatio, MAX_RATIO)
+            zoom = (zoom / factor).coerceIn(minRatio, maxRatio)
         }
     }
 
@@ -315,14 +290,12 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
     /** Animasi mulus kembali ke orientasi & zoom awal. */
     fun resetCamera() {
         synchronized(lock) {
-            resetFromYaw = wrapAngle(yaw)
-            resetFromPitch = wrapAngle(pitch)
-            resetFromRoll = wrapAngle(roll)
+            resetFromQuat = puzzleQuat
             resetFromZoom = zoom
             resetT = 0f
             resetting = true
-            velYaw = 0f
-            velPitch = 0f
+            velX = 0f
+            velY = 0f
         }
     }
 
@@ -345,6 +318,10 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         GLES30.glViewport(0, 0, width, height)
     }
 
+    private fun ensurePool(pool: ArrayList<FloatArray>, n: Int) {
+        while (pool.size < n) pool.add(FloatArray(16))
+    }
+
     override fun onDrawFrame(gl: GL10?) {
         val prog = program ?: return
         val now = System.nanoTime()
@@ -359,10 +336,25 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         controller.update(dt)
         val cubies = ContractAdapter.cubies(controller)
         pickList = cubies
-        updateBounds(cubies)
+
+        // model engine + kunci mesh sekali per frame
+        val n = cubies.size
+        ensurePool(engineModels, n)
+        ensurePool(worldModels, n)
+        frameKeys.clear()
+        for (i in 0 until n) {
+            ContractAdapter.modelInto(cubies[i], engineModels[i])
+            frameKeys.add(ContractAdapter.meshKey(cubies[i]))
+        }
+        updateBounds(n, dt)
 
         stepCamera(dt)
         val camPos = buildCameraMatrices()
+
+        // model dunia = rotasi puzzle * model engine
+        for (i in 0 until n) {
+            Matrix.multiplyMM(worldModels[i], 0, puzzleRotM, 0, engineModels[i], 0)
+        }
 
         val w: Int
         val h: Int
@@ -388,7 +380,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         prog.setInt("uMode", 1)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
 
-        // --- lantai + refleksi ---
+        // --- lantai + refleksi (lantai tetap di bawah relatif tampilan) ---
         if (fade > 0.01f) {
             GLES30.glEnable(GLES30.GL_BLEND)
             GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
@@ -437,9 +429,10 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
 
     private fun drawCore(prog: PbrShaderProgram, mirror: Boolean) {
         if (!showInnerCore) return
-        Matrix.setIdentityM(modelM, 0)
+        Matrix.setIdentityM(tmpM, 0)
         val s = coreScale
-        Matrix.scaleM(modelM, 0, s, s, s)
+        Matrix.scaleM(tmpM, 0, s, s, s)
+        Matrix.multiplyMM(modelM, 0, puzzleRotM, 0, tmpM, 0)
         if (mirror) {
             System.arraycopy(modelM, 0, tmpM, 0, 16)
             Matrix.multiplyMM(modelM, 0, mirrorM, 0, tmpM, 0)
@@ -447,26 +440,22 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         drawMesh(prog, BevelMeshBuilder.KEY_INNER_CORE, modelM, FinishParams.PLASTIC, noColors)
     }
 
-    private fun viewDepth(c: CubieRenderData): Float {
-        val m = ContractAdapter.model(c)
-        return viewM[2] * m[12] + viewM[6] * m[13] + viewM[10] * m[14] + viewM[14]
-    }
+    private fun viewDepth(m: FloatArray): Float =
+        viewM[2] * m[12] + viewM[6] * m[13] + viewM[10] * m[14] + viewM[14]
 
     private fun drawCubies(prog: PbrShaderProgram, cubies: List<CubieRenderData>, wantGlass: Boolean, mirror: Boolean) {
-        val list = ArrayList<CubieRenderData>(cubies.size)
-        for (c in cubies) {
-            val fin = FinishParams.fromName(ContractAdapter.finishName(c))
-            if (fin.isGlass == wantGlass) list.add(c)
-        }
-        if (list.isEmpty()) return
-        if (wantGlass && !mirror) list.sortBy { viewDepth(it) } // jauh -> dekat
-        for (c in list) {
-            val src = ContractAdapter.model(c)
+        if (cubies.isEmpty()) return
+        val fin = FinishParams.fromName(ContractAdapter.finishName(cubies[0]))
+        if (fin.isGlass != wantGlass) return
+        val order = ArrayList<Int>(cubies.size)
+        for (i in cubies.indices) order.add(i)
+        if (wantGlass && !mirror) order.sortBy { viewDepth(worldModels[it]) } // jauh -> dekat
+        for (i in order) {
+            val src = worldModels[i]
             if (mirror) Matrix.multiplyMM(modelM, 0, mirrorM, 0, src, 0)
             else System.arraycopy(src, 0, modelM, 0, 16)
-            fillFaceColors(c, faceColorBuf)
-            drawMesh(prog, ContractAdapter.meshKey(c), modelM,
-                FinishParams.fromName(ContractAdapter.finishName(c)), faceColorBuf)
+            fillFaceColors(cubies[i], faceColorBuf)
+            drawMesh(prog, frameKeys[i], modelM, fin, faceColorBuf)
         }
     }
 
@@ -494,7 +483,29 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         GLES30.glDrawElements(GLES30.GL_TRIANGLES, g.indexCount, GLES30.GL_UNSIGNED_INT, 0)
     }
 
-    private fun meshFor(key: String): MeshData = meshCache.getOrPut(key) { BevelMeshBuilder.build(key) }
+    /** Membangun mesh dengan routing customMeshKey (SMOD_ / MEGA_) sebelum jalur bevel normal. */
+    private fun buildMesh(key: String): MeshData {
+        if (key.startsWith("SMOD_")) {
+            return ShapeModMeshHelper.buildIfSupported(key) ?: BevelMeshBuilder.build("CUBE_BEVEL")
+        }
+        if (key.startsWith("MEGA_")) {
+            return MegaSeriesMeshHelper.buildIfSupported(key) ?: BevelMeshBuilder.build("CUBE_BEVEL")
+        }
+        return BevelMeshBuilder.build(key)
+    }
+
+    /** Thread-safe: double-checked lock agar mesh tidak pernah dibangun ganda secara paralel. */
+    private fun meshFor(key: String): MeshData {
+        val hit = meshCache[key]
+        if (hit != null) return hit
+        synchronized(meshLock) {
+            val again = meshCache[key]
+            if (again != null) return again
+            val built = buildMesh(key)
+            meshCache[key] = built
+            return built
+        }
+    }
 
     private fun gpuMesh(key: String): GpuMesh = gpuMeshes.getOrPut(key) {
         val data = meshFor(key)
@@ -524,45 +535,72 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         GpuMesh(ids[0], data.indices.size)
     }
 
-    /** Radius bola pembatas dari seluruh vertex; dihitung ulang hanya saat puzzle berganti. */
-    private fun updateBounds(cubies: List<CubieRenderData>) {
-        val key = ContractAdapter.puzzleName + ":" + cubies.size
-        if (cubies.isEmpty() || key == boundsKey) return
-        var r2 = 0f
-        var maxY = 0f
-        for (c in cubies) {
-            val m = ContractAdapter.model(c)
-            val v = meshFor(ContractAdapter.meshKey(c)).vertices
-            for (i in v.indices step BevelMeshBuilder.STRIDE_FLOATS) {
-                val x = m[0] * v[i] + m[4] * v[i + 1] + m[8] * v[i + 2] + m[12]
-                val y = m[1] * v[i] + m[5] * v[i + 1] + m[9] * v[i + 2] + m[13]
-                val z = m[2] * v[i] + m[6] * v[i + 1] + m[10] * v[i + 2] + m[14]
-                r2 = max(r2, x * x + y * y + z * z)
-                maxY = max(maxY, abs(y))
-            }
+    /**
+     * Radius bola pembatas aktual (bola pembatas per-mesh yang ditransformasi), dihitung tiap frame secara murah.
+     * Berubah dinamis saat bentuk berubah (Mirror Blocks, Ghost Cube, Square-1 setelah diacak) dan dihaluskan.
+     */
+    private fun computeRadius(n: Int): Float {
+        var r = 0f
+        for (i in 0 until n) {
+            val mesh = meshFor(frameKeys[i])
+            val mn = mesh.boundsMin
+            val mx = mesh.boundsMax
+            val cx = (mn[0] + mx[0]) * 0.5f
+            val cy = (mn[1] + mx[1]) * 0.5f
+            val cz = (mn[2] + mx[2]) * 0.5f
+            val hx = (mx[0] - mn[0]) * 0.5f
+            val hy = (mx[1] - mn[1]) * 0.5f
+            val hz = (mx[2] - mn[2]) * 0.5f
+            val rad = sqrt(hx * hx + hy * hy + hz * hz)
+            val m = engineModels[i]
+            val wx = m[0] * cx + m[4] * cy + m[8] * cz + m[12]
+            val wy = m[1] * cx + m[5] * cy + m[9] * cz + m[13]
+            val wz = m[2] * cx + m[6] * cy + m[10] * cz + m[14]
+            val sx = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])
+            val sy = sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6])
+            val sz = sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10])
+            val s = max(sx, max(sy, sz))
+            r = max(r, sqrt(wx * wx + wy * wy + wz * wz) + rad * s)
         }
-        radius = sqrt(r2)
-        floorY = -(maxY + 0.12f)
+        return r
+    }
+
+    private fun updateBounds(n: Int, dt: Float) {
+        if (n == 0) return
+        val target = computeRadius(n)
+        if (target < 1e-3f) return
+        val key = ContractAdapter.puzzleName + ":" + n
+        if (key != boundsKey) {
+            // puzzle berganti: snap langsung & kembalikan zoom
+            radius = target
+            if (boundsKey.isNotEmpty()) synchronized(lock) { zoom = 1f; resetting = false }
+            boundsKey = key
+        } else if (abs(target - radius) > radius * 0.002f) {
+            radius += (target - radius) * min(1f, dt * RADIUS_SMOOTH_RATE)
+        }
+        floorY = -(radius * 0.9f + 0.1f)
         floorR = max(FLOOR_HALF_SIZE, radius * 2.9f)
-        if (boundsKey.isNotEmpty()) synchronized(lock) { zoom = 1f; resetting = false }
-        boundsKey = key
     }
 
     // =====================================================================
-    // Kamera 360° Horizon-Locked (Anti-Nyerong)
+    // Kamera 360° Trackball Quaternion (tanpa Euler, tanpa horizon-lock)
     // =====================================================================
 
-    /** Menerapkan geseran layar (dx, dy) dalam radian ke (yaw, pitch) tanpa menghasilkan roll liar. */
-    private fun applyScreenOrbit(dYawScreen: Float, dPitchScreen: Float) {
-        val cr = cos(roll)
-        val sr = sin(roll)
-        // Kompensasi bila pengguna sengaja memutar roll dengan 2 jari agar arah geser layar tetap konsisten
-        val sdx = dYawScreen * cr + dPitchScreen * sr
-        val sdy = -dYawScreen * sr + dPitchScreen * cr
-        pitch = wrapAngle(pitch + sdy)
-        val hemi = if (cos(pitch) >= 0f) 1f else -1f
-        yaw = wrapAngle(yaw + sdx * hemi)
-        camQ = composeCamQ(yaw, pitch, roll)
+    /**
+     * Terapkan drag layar (dxRad, dyRad; dx>0 kanan, dy>0 bawah) sebagai rotasi dunia di sekitar
+     * sumbu basis kamera aktual. LEFT-MULTIPLY. Harus dipanggil di dalam synchronized(lock).
+     */
+    private fun applyScreenRotation(dxRad: Float, dyRad: Float) {
+        val ang = hypot(dxRad, dyRad)
+        if (ang < 1e-7f) return
+        val axis = camRight * dyRad + camUp * dxRad
+        puzzleQuat = (Quat.fromAxisAngle(axis, ang) * puzzleQuat).normalized()
+    }
+
+    /** Putar di sekitar sumbu depan kamera (camRight x camUp). Panggil di dalam synchronized(lock). */
+    private fun applyRoll(angleRad: Float) {
+        if (abs(angleRad) < 1e-7f) return
+        puzzleQuat = (Quat.fromAxisAngle(camFront, angleRad) * puzzleQuat).normalized()
     }
 
     private fun stepCamera(dt: Float) {
@@ -571,76 +609,87 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                 resetT += dt / RESET_DURATION_SEC
                 val t = min(resetT, 1f)
                 val e = t * t * (3f - 2f * t)
-                yaw = resetFromYaw + wrapAngle(DEFAULT_YAW - resetFromYaw) * e
-                pitch = resetFromPitch + wrapAngle(DEFAULT_PITCH - resetFromPitch) * e
-                roll = resetFromRoll + wrapAngle(0f - resetFromRoll) * e
-                camQ = composeCamQ(yaw, pitch, roll)
+                puzzleQuat = resetFromQuat.slerp(defaultQuat, e)
                 zoom = resetFromZoom + (1f - resetFromZoom) * e
-                velYaw = 0f; velPitch = 0f
+                velX = 0f; velY = 0f
                 if (t >= 1f) {
-                    yaw = DEFAULT_YAW
-                    pitch = DEFAULT_PITCH
-                    roll = 0f
-                    camQ = composeCamQ(yaw, pitch, roll)
+                    puzzleQuat = defaultQuat
+                    zoom = 1f
                     resetting = false
                 }
             } else if (!dragging) {
-                val speed = hypot(velYaw, velPitch)
+                val speed = hypot(velX, velY)
                 if (speed > 0.015f) {
-                    pitch = wrapAngle(pitch + velPitch * dt)
-                    yaw = wrapAngle(yaw + velYaw * dt)
-                    camQ = composeCamQ(yaw, pitch, roll)
+                    applyScreenRotation(velX * dt, velY * dt)
                     val decay = exp(-INERTIA_DAMPING * dt)
-                    velYaw *= decay
-                    velPitch *= decay
+                    velX *= decay
+                    velY *= decay
                 } else {
-                    velYaw = 0f; velPitch = 0f
+                    velX = 0f; velY = 0f
                 }
             }
         }
     }
 
+    /** Framing dari PuzzleCatalog (CameraFramingSpec), diskalakan ke radius aktual. */
+    private fun currentFraming(): CameraFramingSpec {
+        val base: CameraFramingSpec? = try {
+            ContractAdapter.puzzleType?.let { PuzzleCatalog.getCameraFraming(it) }
+        } catch (_: Throwable) {
+            null
+        }
+        return if (base != null && base.boundingRadius > 1e-3f) base.scaledBy(radius / base.boundingRadius)
+        else CameraFramingSpec(radius, 2.6f, 1.25f, 5.0f)
+    }
+
     /** Membangun view/proj/viewProj, menyimpan invers untuk raycast; mengembalikan posisi kamera dunia. */
     private fun buildCameraMatrices(): FloatArray {
-        val q: FloatArray
+        val q: Quat
         val zm: Float
         val w: Int
         val h: Int
+        val framing = currentFraming()
         synchronized(lock) {
-            q = camQ.copyOf()
+            q = puzzleQuat
             w = viewportW; h = viewportH
             val aspect = w.toFloat() / h.toFloat()
             val half = atan(tan(Math.toRadians(FOV_Y_DEG * 0.5).toFloat()) * min(1f, aspect))
-            val def = radius / sin(half) * 1.42f
-            minRatio = radius * 1.25f / def
-            zoom = zoom.coerceIn(minRatio, MAX_RATIO)
+            val fit = radius / sin(half) * 1.15f
+            val def = max(framing.defaultDistance, fit)
+            minRatio = framing.minDistance / def
+            maxRatio = max(framing.maxDistance / def, minRatio + 0.1f)
+            zoom = zoom.coerceIn(minRatio, maxRatio)
             zm = def * zoom
         }
-        val rot = FloatArray(16)
-        QuatMath.toMatrix(q, rot)
+        val rot = q.toMat4()
+        System.arraycopy(rot, 0, puzzleRotM, 0, 16)
+        val inv = q.conjugate().toMat4()
+
         Matrix.setIdentityM(tmpM, 0)
         Matrix.translateM(tmpM, 0, 0f, 0f, -zm)
-        Matrix.multiplyMM(viewM, 0, tmpM, 0, rot, 0)
+        Matrix.multiplyMM(viewM, 0, tmpM, 0, baseRot, 0)
         Matrix.perspectiveM(projM, 0, FOV_Y_DEG, w.toFloat() / h.toFloat(), 0.2f, max(120f, zm + floorR + radius))
         Matrix.multiplyMM(vpM, 0, projM, 0, viewM, 0)
         synchronized(lock) {
             hasMatrices = Matrix.invertM(invViewProj, 0, vpM, 0)
-            System.arraycopy(rot, 0, camRot, 0, 16)
+            System.arraycopy(inv, 0, pickInvRot, 0, 16)
         }
-        return floatArrayOf(zm * rot[2], zm * rot[6], zm * rot[10])
+        return floatArrayOf(zm * baseRot[2], zm * baseRot[6], zm * baseRot[10])
     }
 
     // =====================================================================
-    // Raycasting
+    // Raycasting (semua dalam ruang engine: invers puzzleQuat diterapkan pada ray dunia)
     // =====================================================================
 
     private fun screenRay(px: Float, py: Float, o: FloatArray, d: FloatArray): Boolean {
         val inv = FloatArray(16)
+        val invRot = FloatArray(16)
         var w = 1
         var h = 1
         synchronized(lock) {
             if (!hasMatrices) return false
             System.arraycopy(invViewProj, 0, inv, 0, 16)
+            System.arraycopy(pickInvRot, 0, invRot, 0, 16)
             w = viewportW; h = viewportH
         }
         val nx = 2f * px / w - 1f
@@ -654,8 +703,13 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         val dx = f4[0] - n4[0]; val dy = f4[1] - n4[1]; val dz = f4[2] - n4[2]
         val l = sqrt(dx * dx + dy * dy + dz * dz)
         if (l < 1e-9f) return false
-        o[0] = n4[0]; o[1] = n4[1]; o[2] = n4[2]
-        d[0] = dx / l; d[1] = dy / l; d[2] = dz / l
+        // dunia -> ruang engine
+        val oe = FloatArray(4)
+        val de = FloatArray(4)
+        Matrix.multiplyMV(oe, 0, invRot, 0, floatArrayOf(n4[0], n4[1], n4[2], 1f), 0)
+        Matrix.multiplyMV(de, 0, invRot, 0, floatArrayOf(dx / l, dy / l, dz / l, 0f), 0)
+        o[0] = oe[0]; o[1] = oe[1]; o[2] = oe[2]
+        d[0] = de[0]; d[1] = de[1]; d[2] = de[2]
         return true
     }
 
@@ -690,6 +744,55 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         return t
     }
 
+    /** Pre-cek bola pembatas (ruang engine) sebelum invers matriks & uji segitiga. */
+    private fun raySphereHit(o: FloatArray, d: FloatArray, m: FloatArray, mesh: MeshData, bestT: Float): Boolean {
+        val mn = mesh.boundsMin
+        val mx = mesh.boundsMax
+        val cx = (mn[0] + mx[0]) * 0.5f
+        val cy = (mn[1] + mx[1]) * 0.5f
+        val cz = (mn[2] + mx[2]) * 0.5f
+        val hx = (mx[0] - mn[0]) * 0.5f
+        val hy = (mx[1] - mn[1]) * 0.5f
+        val hz = (mx[2] - mn[2]) * 0.5f
+        val sx = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])
+        val sy = sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6])
+        val sz = sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10])
+        val r = sqrt(hx * hx + hy * hy + hz * hz) * max(sx, max(sy, sz)) + 1e-3f
+        val wx = m[0] * cx + m[4] * cy + m[8] * cz + m[12]
+        val wy = m[1] * cx + m[5] * cy + m[9] * cz + m[13]
+        val wz = m[2] * cx + m[6] * cy + m[10] * cz + m[14]
+        val ocx = wx - o[0]; val ocy = wy - o[1]; val ocz = wz - o[2]
+        val tca = ocx * d[0] + ocy * d[1] + ocz * d[2]
+        if (tca + r < 0f) return false
+        val d2 = ocx * ocx + ocy * ocy + ocz * ocz - tca * tca
+        val r2 = r * r
+        if (d2 > r2) return false
+        val entry = tca - sqrt(max(r2 - d2, 0f))
+        return entry <= bestT
+    }
+
+    /** Uji slab AABB di ruang lokal mesh; parameter t sama dengan ray dunia/engine. */
+    private fun rayAabbHit(lo: FloatArray, ld: FloatArray, mn: FloatArray, mx: FloatArray, bestT: Float): Boolean {
+        val pad = 1e-3f
+        var tMin = 0f
+        var tMax = bestT
+        for (i in 0 until 3) {
+            val lowB = mn[i] - pad
+            val highB = mx[i] + pad
+            if (abs(ld[i]) < 1e-9f) {
+                if (lo[i] < lowB || lo[i] > highB) return false
+            } else {
+                var t1 = (lowB - lo[i]) / ld[i]
+                var t2 = (highB - lo[i]) / ld[i]
+                if (t1 > t2) { val tmp = t1; t1 = t2; t2 = tmp }
+                if (t1 > tMin) tMin = t1
+                if (t2 < tMax) tMax = t2
+                if (tMin > tMax) return false
+            }
+        }
+        return true
+    }
+
     private fun pickAt(px: Float, py: Float): PickHit? {
         val o = FloatArray(3)
         val d = FloatArray(3)
@@ -698,16 +801,20 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         var best: PickHit? = null
         val inv = FloatArray(16)
         val nTri = FloatArray(3)
+        val lo = FloatArray(4)
+        val ld = FloatArray(4)
+        val o4 = floatArrayOf(o[0], o[1], o[2], 1f)
+        val d4 = floatArrayOf(d[0], d[1], d[2], 0f)
         for (c in pickList) {
             val key = ContractAdapter.meshKey(c)
             if (key == BevelMeshBuilder.KEY_INNER_CORE) continue
             val mesh = meshFor(key)
             val model = ContractAdapter.model(c)
+            if (!raySphereHit(o, d, model, mesh, bestT)) continue
             if (!Matrix.invertM(inv, 0, model, 0)) continue
-            val lo = FloatArray(4)
-            val ld = FloatArray(4)
-            Matrix.multiplyMV(lo, 0, inv, 0, floatArrayOf(o[0], o[1], o[2], 1f), 0)
-            Matrix.multiplyMV(ld, 0, inv, 0, floatArrayOf(d[0], d[1], d[2], 0f), 0)
+            Matrix.multiplyMV(lo, 0, inv, 0, o4, 0)
+            Matrix.multiplyMV(ld, 0, inv, 0, d4, 0)
+            if (!rayAabbHit(lo, ld, mesh.boundsMin, mesh.boundsMax, bestT)) continue
             val idx = mesh.indices
             var cT = Float.MAX_VALUE
             val cN = FloatArray(3)
@@ -768,6 +875,8 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
         return atan2(e.getY(1) - e.getY(0), e.getX(1) - e.getX(0))
     }
 
+    private fun sensitivity(): Float = synchronized(lock) { PIF / min(viewportW, viewportH).toFloat() }
+
     private fun resolveSwipe(x: Float, y: Float) {
         val n = hitNormal
         var dir: FloatArray? = null
@@ -787,15 +896,17 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
             }
         }
         if (dir == null || sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]) < 1e-4f) {
-            val rot = FloatArray(16)
-            synchronized(lock) { System.arraycopy(camRot, 0, rot, 0, 16) }
+            // fallback: vektor geser layar pada basis kamera, dibawa ke ruang engine lewat invers puzzleQuat
+            val invRot = FloatArray(16)
+            synchronized(lock) { System.arraycopy(pickInvRot, 0, invRot, 0, 16) }
             val sdx = x - downX
             val sdy = y - downY
-            val rx = rot[0]; val ry = rot[4]; val rz = rot[8]
-            val ux = rot[1]; val uy = rot[5]; val uz = rot[9]
-            var fx = rx * sdx - ux * sdy
-            var fy = ry * sdx - uy * sdy
-            var fz = rz * sdx - uz * sdy
+            val wxv = camRight.x * sdx - camUp.x * sdy
+            val wyv = camRight.y * sdx - camUp.y * sdy
+            val wzv = camRight.z * sdx - camUp.z * sdy
+            val e4 = FloatArray(4)
+            Matrix.multiplyMV(e4, 0, invRot, 0, floatArrayOf(wxv, wyv, wzv, 0f), 0)
+            var fx = e4[0]; var fy = e4[1]; var fz = e4[2]
             val dn = fx * n[0] + fy * n[1] + fz * n[2]
             fx -= n[0] * dn; fy -= n[1] * dn; fz -= n[2] * dn
             dir = floatArrayOf(fx, fy, fz)
@@ -815,7 +926,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                 lastX = event.x; lastY = event.y
                 lastMoveTime = event.eventTime
                 synchronized(lock) {
-                    velYaw = 0f; velPitch = 0f
+                    velX = 0f; velY = 0f
                     resetting = false
                     dragging = true
                 }
@@ -842,8 +953,6 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
             MotionEvent.ACTION_POINTER_DOWN -> {
                 tapCandidate = false
                 if (event.pointerCount >= 2) {
-                    // 2 jari di layar (baik dari area kosong maupun dari atas kubus):
-                    // aktifkan mode 2-jari presisi (cubit zoom + putar twist + geser orbit 360°).
                     touchMode = TouchMode.TWO_FINGER
                     pinchLastDist = pointerDistance(event)
                     pinchLastAngle = pointerAngle(event)
@@ -851,7 +960,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                     pinchLastMidY = (event.getY(0) + event.getY(1)) * 0.5f
                     lastMoveTime = event.eventTime
                     synchronized(lock) {
-                        velYaw = 0f; velPitch = 0f
+                        velX = 0f; velY = 0f
                         resetting = false
                         dragging = true
                     }
@@ -867,21 +976,14 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                         }
                     }
                     TouchMode.ORBIT -> {
-                        val dx = event.x - lastX
-                        val dy = event.y - lastY
                         val dtSec = max((event.eventTime - lastMoveTime) / 1000f, 0.001f)
-                        var scale = PIF
-                        synchronized(lock) { scale = PIF / min(viewportW, viewportH).toFloat() }
-                        val dYawScreen = dx * scale
-                        val dPitchScreen = dy * scale
+                        val sens = sensitivity()
+                        val dxRad = (event.x - lastX) * sens
+                        val dyRad = (event.y - lastY) * sens
                         synchronized(lock) {
-                            val prevYaw = yaw
-                            val prevPitch = pitch
-                            applyScreenOrbit(dYawScreen, dPitchScreen)
-                            val actualDYaw = wrapAngle(yaw - prevYaw)
-                            val actualDPitch = wrapAngle(pitch - prevPitch)
-                            velYaw = (velYaw * 0.45f + 0.55f * (actualDYaw / dtSec)).coerceIn(-MAX_ANG_VEL, MAX_ANG_VEL)
-                            velPitch = (velPitch * 0.45f + 0.55f * (actualDPitch / dtSec)).coerceIn(-MAX_ANG_VEL, MAX_ANG_VEL)
+                            applyScreenRotation(dxRad, dyRad)
+                            velX = (velX * 0.45f + 0.55f * (dxRad / dtSec)).coerceIn(-MAX_ANG_VEL, MAX_ANG_VEL)
+                            velY = (velY * 0.45f + 0.55f * (dyRad / dtSec)).coerceIn(-MAX_ANG_VEL, MAX_ANG_VEL)
                         }
                         lastX = event.x; lastY = event.y
                         lastMoveTime = event.eventTime
@@ -892,23 +994,20 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                             val angle = pointerAngle(event)
                             val midX = (event.getX(0) + event.getX(1)) * 0.5f
                             val midY = (event.getY(0) + event.getY(1)) * 0.5f
-
                             val dMidX = midX - pinchLastMidX
                             val dMidY = midY - pinchLastMidY
                             val dTwist = wrapAngle(angle - pinchLastAngle)
-
-                            var scale = PIF
-                            synchronized(lock) { scale = PIF / min(viewportW, viewportH).toFloat() }
+                            val sens = sensitivity()
 
                             synchronized(lock) {
                                 // 1. Zoom cubit halus
                                 if (pinchLastDist > 1f && dist > 1f) {
-                                    zoom = (zoom * pinchLastDist / dist).coerceIn(minRatio, MAX_RATIO)
+                                    zoom = (zoom * pinchLastDist / dist).coerceIn(minRatio, maxRatio)
                                 }
-                                // 2. Putar 2-jari (roll sesuai arah putaran kedua jari)
-                                roll = wrapAngle(roll - dTwist)
-                                // 3. Geser titik tengah 2 jari = orbit 360° presisi ke segala arah
-                                applyScreenOrbit(dMidX * scale * 1.15f, dMidY * scale * 1.15f)
+                                // 2. Twist 2-jari = roll di sumbu depan kamera (searah putaran jari di layar)
+                                applyRoll(-dTwist)
+                                // 3. Geser titik tengah = orbit trackball 360°
+                                applyScreenRotation(dMidX * sens * 1.15f, dMidY * sens * 1.15f)
                             }
                             pinchLastDist = dist
                             pinchLastAngle = angle
@@ -927,7 +1026,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                     lastY = event.getY(remaining)
                     lastMoveTime = event.eventTime
                     touchMode = TouchMode.ORBIT
-                    synchronized(lock) { velYaw = 0f; velPitch = 0f }
+                    synchronized(lock) { velX = 0f; velY = 0f }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -940,7 +1039,7 @@ class RubiksGLRenderer(private val controller: PuzzleController) : GLSurfaceView
                 synchronized(lock) {
                     dragging = false
                     if (event.eventTime - lastMoveTime > 85L || touchMode != TouchMode.ORBIT) {
-                        velYaw = 0f; velPitch = 0f
+                        velX = 0f; velY = 0f
                     }
                 }
                 touchMode = TouchMode.NONE

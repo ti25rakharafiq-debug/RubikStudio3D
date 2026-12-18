@@ -20,18 +20,25 @@ class FinishParams(
 ) {
     companion object {
         val PLASTIC = FinishParams(floatArrayOf(0.012f, 0.012f, 0.014f), 0f, 0.38f, 0f, 0.5f, 0.35f, 1f, 0.15f, 0f, 0.05f, 0f, false)
-        val CRYSTAL_GLASS = FinishParams(floatArrayOf(0.02f, 0.03f, 0.04f), 0f, 0.05f, 0f, 0.12f, 1f, 0.52f, 1.0f, 0f, 0f, 0f, true)
-        val MIRROR_TITANIUM = FinishParams(floatArrayOf(0.05f, 0.055f, 0.06f), 1f, 0.14f, 0.8f, 0.35f, 0.15f, 1f, 0.3f, 0.85f, 0.55f, 0f, false)
-        val CARBON_GOLD = FinishParams(floatArrayOf(0.02f, 0.02f, 0.022f), 0.92f, 0.26f, 0.4f, 0.4f, 0.45f, 1f, 0.35f, 0.65f, 0.4f, 0.35f, false)
+        val CRYSTAL_GLASS = FinishParams(floatArrayOf(0.02f, 0.03f, 0.04f), 0f, 0.04f, 0f, 0.10f, 1f, 0.56f, 1.0f, 0f, 0f, 0f, true)
+        val MIRROR_TITANIUM = FinishParams(floatArrayOf(0.05f, 0.055f, 0.06f), 1f, 0.09f, 0.85f, 0.26f, 0.6f, 1f, 0.7f, 0.7f, 0.35f, 0f, false)
+        val CARBON_GOLD = FinishParams(floatArrayOf(0.016f, 0.016f, 0.018f), 0.92f, 0.20f, 0.35f, 0.36f, 0.85f, 1f, 0.6f, 0.65f, 0.4f, 0.35f, false)
+        val FROSTED_QUARTZ = FinishParams(floatArrayOf(0.055f, 0.062f, 0.075f), 0.04f, 0.58f, 0f, 0.62f, 0.35f, 0.90f, 0.9f, 0f, 0.85f, 0f, true)
+        val NEON_OBSIDIAN = FinishParams(floatArrayOf(0.004f, 0.005f, 0.008f), 0.35f, 0.10f, 0.30f, 0.08f, 1f, 0.92f, 1.0f, 0.1f, 0f, 0f, false)
+        val CLASSIC_COMPETITION = FinishParams(floatArrayOf(0.010f, 0.010f, 0.012f), 0.02f, 0.18f, 0f, 0.42f, 0.65f, 1f, 0.35f, 0f, 0.03f, 0f, false)
 
         private val cache = HashMap<String, FinishParams>()
 
+        /** Menerima id/nama enum/displayName FinishMaterial dengan pemisah apa pun ("FROSTED_QUARTZ", "frosted quartz", ...). */
         fun fromName(name: String): FinishParams = cache.getOrPut(name) {
-            val n = name.uppercase()
+            val n = name.uppercase().filter { it.isLetterOrDigit() }
             when {
+                n.contains("FROST") || n.contains("QUARTZ") -> FROSTED_QUARTZ
+                n.contains("NEON") || n.contains("OBSIDIAN") -> NEON_OBSIDIAN
                 n.contains("GLASS") || n.contains("CRYSTAL") -> CRYSTAL_GLASS
                 n.contains("TITANIUM") || n.contains("MIRROR") -> MIRROR_TITANIUM
                 n.contains("CARBON") || n.contains("GOLD") -> CARBON_GOLD
+                n.contains("CLASSIC") || n.contains("COMPETITION") || n.contains("GLOSS") -> CLASSIC_COMPETITION
                 else -> PLASTIC
             }
         }
@@ -101,12 +108,12 @@ class PbrShaderProgram {
     fun applyFinish(p: FinishParams) {
         setVec3("uBodyColor", p.bodyColor[0], p.bodyColor[1], p.bodyColor[2])
         setFloat("uMetallic", p.metallic)
-        setFloat("uRoughness", maxOf(p.roughness, 0.24f))
+        setFloat("uRoughness", p.roughness.coerceIn(0.03f, 1f))
         setFloat("uBodyMetallic", p.bodyMetallic)
         setFloat("uBodyRoughness", p.bodyRoughness)
-        setFloat("uClearcoat", minOf(p.clearcoat, 0.45f))
+        setFloat("uClearcoat", p.clearcoat.coerceIn(0f, 1f))
         setFloat("uGlassAlpha", p.glassAlpha)
-        setFloat("uRimBoost", minOf(p.rimBoost, 0.35f))
+        setFloat("uRimBoost", p.rimBoost.coerceIn(0f, 1.2f))
         setFloat("uAnisotropy", p.anisotropy)
         setFloat("uGrain", p.grain)
         setFloat("uGoldTint", p.goldTint)
@@ -239,27 +246,41 @@ float rectLight(vec3 d, vec3 c, vec3 up, float w, float h, float soft) {
     return 1.0 - smoothstep(-soft, soft, dist);
 }
 
-// Lingkungan studio prosedural: 3 softbox + garis horizon tajam + lantai gelap
+// Lingkungan studio prosedural (ruang studio: x kanan-kamera, y atas dunia, z depan-kamera).
+// 3 softbox depan + 2 softbox belakang + horizon + lantai terang-lembut agar sisi belakang tidak hitam.
 vec3 studioEnv(vec3 d, float rough) {
     float soft = 0.03 + rough * rough * 1.1;
     float y = d.y;
-    vec3 col = mix(vec3(0.020, 0.024, 0.031), vec3(0.085, 0.100, 0.122), smoothstep(-0.15, 0.95, y));
-    col = mix(col, vec3(0.010, 0.012, 0.016), 1.0 - smoothstep(-0.45, 0.0, y));
+    vec3 col = mix(vec3(0.050, 0.058, 0.072), vec3(0.120, 0.138, 0.168), smoothstep(-0.15, 0.95, y));
+    col = mix(col, vec3(0.045, 0.045, 0.050), 1.0 - smoothstep(-0.45, 0.0, y));
     float hw = 0.010 + rough * 0.22;
     float hl = exp(-(y * y) / (hw * hw));
     col += vec3(0.55, 0.62, 0.72) * hl * 0.85 * (1.0 - 0.6 * rough);
     col += vec3(1.00, 0.98, 0.95) * 2.4 * rectLight(d, vec3(0.0, 1.0, 0.25), vec3(0.0, 0.0, 1.0), 0.85, 0.55, soft);
     col += vec3(1.00, 0.94, 0.86) * 1.5 * rectLight(d, vec3(-1.0, 0.45, 0.35), vec3(0.0, 1.0, 0.0), 0.33, 0.85, soft);
     col += vec3(0.82, 0.90, 1.00) * 1.2 * rectLight(d, vec3(1.0, 0.30, -0.30), vec3(0.0, 1.0, 0.0), 0.26, 0.80, soft);
+    col += vec3(0.85, 0.92, 1.00) * 1.3 * rectLight(d, vec3(-0.50, 0.55, -1.0), vec3(0.0, 1.0, 0.0), 0.75, 0.55, soft);
+    col += vec3(1.00, 0.95, 0.90) * 0.9 * rectLight(d, vec3(0.40, -0.70, -0.80), vec3(0.0, 1.0, 0.0), 0.70, 0.45, soft);
     return col;
 }
 
-vec3 irradiance(vec3 n) {
-    vec3 amb = mix(vec3(0.030, 0.035, 0.045), vec3(0.17, 0.19, 0.23), n.y * 0.5 + 0.5);
-    amb += vec3(1.00, 0.98, 0.95) * 0.55 * max(n.y, 0.0);
-    amb += vec3(1.00, 0.94, 0.86) * 0.30 * max(dot(n, normalize(vec3(-1.0, 0.45, 0.35))), 0.0);
-    amb += vec3(0.82, 0.90, 1.00) * 0.24 * max(dot(n, normalize(vec3(1.0, 0.30, -0.30))), 0.0);
+float wrapLambert(float ndl, float wrap) {
+    return max((ndl + wrap) / (1.0 + wrap), 0.0);
+}
+
+// Irradiansi hemisphere (sky + ground bounce) + lobus lembut softbox, semua dengan wrap.
+// ns = normal di ruang studio, ny = normal.y dunia.
+vec3 irradiance(vec3 ns, float ny) {
+    vec3 amb = mix(vec3(0.115, 0.108, 0.104), vec3(0.300, 0.330, 0.400), ny * 0.5 + 0.5);
+    amb += vec3(1.00, 0.98, 0.95) * 0.30 * wrapLambert(dot(ns, normalize(vec3(0.35, 0.75, 0.55))), 0.5);
+    amb += vec3(1.00, 0.94, 0.86) * 0.20 * wrapLambert(dot(ns, normalize(vec3(-1.0, 0.30, 0.40))), 0.5);
+    amb += vec3(0.82, 0.90, 1.00) * 0.22 * wrapLambert(dot(ns, normalize(vec3(-0.40, 0.50, -1.0))), 0.5);
+    amb += vec3(1.00, 0.95, 0.90) * 0.16 * wrapLambert(dot(ns, normalize(vec3(0.40, -0.70, -0.60))), 0.5);
     return amb;
+}
+
+vec3 toStudio(vec3 d, vec3 Rh, vec3 Fh) {
+    return vec3(dot(d, Rh), d.y, dot(d, Fh));
 }
 
 // Cook-Torrance: GGX NDF, Schlick-GGX geometri (Smith), Fresnel-Schlick
@@ -277,7 +298,7 @@ float G_Smith(float NoV, float NoL, float rough) {
     return G_SchlickGGX(NoV, k) * G_SchlickGGX(NoL, k);
 }
 vec3 F_Schlick(float c, vec3 F0) {
-    return F0 + (1.0 - F0) * pow(1.0 - c, 5.0);
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - c, 0.0, 1.0), 5.0);
 }
 
 vec2 envBRDFApprox(float roughness, float NoV) {
@@ -288,10 +309,17 @@ vec2 envBRDFApprox(float roughness, float NoV) {
     return vec2(-1.04, 1.04) * a004 + r.zw;
 }
 
-void directLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float metal,
+vec3 safeHalf(vec3 N, vec3 V, vec3 L) {
+    vec3 hs = V + L;
+    float hl = length(hs);
+    return hl > 1e-4 ? hs / hl : N;
+}
+
+void directLight(vec3 N, vec3 V, vec3 L, vec3 radiance, float wrap, vec3 albedo, float metal,
                  float rough, vec3 F0, inout vec3 diff, inout vec3 spec) {
-    vec3 H = normalize(V + L);
-    float NoL = max(dot(N, L), 0.0);
+    vec3 H = safeHalf(N, V, L);
+    float ndl = dot(N, L);
+    float NoL = max(ndl, 0.0);
     float NoV = max(dot(N, V), 1e-3);
     float NoH = max(dot(N, H), 0.0);
     float VoH = max(dot(V, H), 0.0);
@@ -301,12 +329,12 @@ void directLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float metal
     vec3 F = F_Schlick(VoH, F0);
     vec3 sp = D * G * F / (4.0 * NoV * NoL + 1e-3);
     vec3 kd = (1.0 - F) * (1.0 - metal);
-    diff += kd * albedo / PI * radiance * NoL;
+    diff += kd * albedo / PI * radiance * wrapLambert(ndl, wrap);
     spec += sp * radiance * NoL;
 }
 
 float coatDirect(vec3 N, vec3 V, vec3 L) {
-    vec3 H = normalize(V + L);
+    vec3 H = safeHalf(N, V, L);
     float NoL = max(dot(N, L), 0.0);
     float NoV = max(dot(N, V), 1e-3);
     float NoH = max(dot(N, H), 0.0);
@@ -314,7 +342,7 @@ float coatDirect(vec3 N, vec3 V, vec3 L) {
     float a = 0.0036;
     float D = D_GGX(NoH, a);
     float G = G_Smith(NoV, NoL, 0.06);
-    float F = 0.04 + 0.96 * pow(1.0 - VoH, 5.0);
+    float F = 0.04 + 0.96 * pow(clamp(1.0 - VoH, 0.0, 1.0), 5.0);
     return D * G * F / (4.0 * NoV * NoL + 1e-3) * NoL;
 }
 
@@ -350,8 +378,27 @@ void main() {
     }
 
     vec3 N = normalize(vNormal);
-    vec3 V = normalize(uCamPos - vWorldPos);
+    vec3 toCam = uCamPos - vWorldPos;
+    float tcl = length(toCam);
+    vec3 V = tcl > 1e-5 ? toCam / tcl : vec3(0.0, 0.0, 1.0);
     float slot = vSlot;
+
+    // Basis kamera (view-relative): cahaya studio selalu mengikuti kamera sehingga
+    // tidak ada sisi yang jatuh backlight saat puzzle/kamera berputar 360 derajat.
+    vec3 upRef = abs(V.y) > 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+    vec3 Rg = normalize(cross(upRef, V));
+    vec3 Ug = cross(V, Rg);
+    // Bingkai lingkungan: horizon tetap horizontal, softbox berputar mengikuti yaw kamera.
+    vec3 Fh = vec3(V.x, 0.0, V.z);
+    float fhl = length(Fh);
+    if (fhl > 0.05) {
+        Fh /= fhl;
+    } else {
+        Fh = vec3(Ug.x, 0.0, Ug.z);
+        float fl2 = length(Fh);
+        Fh = fl2 > 1e-4 ? Fh / fl2 : vec3(0.0, 0.0, 1.0);
+    }
+    vec3 Rh = cross(vec3(0.0, 1.0, 0.0), Fh);
 
     vec3 albedo = uBodyColor;
     float metal = uBodyMetallic;
@@ -404,34 +451,42 @@ void main() {
     vec3 R = reflect(-V, Nb);
 
     vec2 ab = envBRDFApprox(rough, NoV);
-    vec3 specIBL = studioEnv(R, rough) * (F0 * ab.x + ab.y);
-    vec3 diffIBL = irradiance(Nb) * albedo * (1.0 - metal);
+    vec3 specIBL = studioEnv(toStudio(R, Rh, Fh), rough) * (F0 * ab.x + ab.y);
+    vec3 diffIBL = irradiance(toStudio(Nb, Rh, Fh), Nb.y) * albedo * (1.0 - metal);
     float ao = vAo;
-    float specOcc = clamp(pow(NoV + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    float specOcc = clamp(pow(max(NoV + ao, 1e-4), exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
 
     vec3 diff = diffIBL * ao;
     vec3 spec = specIBL * specOcc;
 
-    vec3 L0 = normalize(vec3(0.0, 1.0, 0.25));
-    vec3 L1 = normalize(vec3(-1.0, 0.45, 0.35));
-    vec3 L2 = normalize(vec3(1.0, 0.30, -0.30));
-    vec3 R0 = vec3(1.00, 0.98, 0.95) * 2.2;
-    vec3 R1 = vec3(1.00, 0.94, 0.86) * 1.6;
-    vec3 R2 = vec3(0.82, 0.90, 1.00) * 1.3;
+    // Key (depan-atas-kanan), Fill (depan-kiri, dingin), Back-fill kiri-atas, Back-fill bawah, Rim lembut
+    vec3 L0 = normalize(Rg * 0.55 + Ug * 0.70 + V * 0.80);
+    vec3 L1 = normalize(-Rg * 0.85 + Ug * 0.20 + V * 0.60);
+    vec3 L2 = normalize(-Rg * 0.55 + Ug * 0.60 - V * 0.75);
+    vec3 L3 = normalize(Rg * 0.45 - Ug * 0.85 - V * 0.50);
+    vec3 L4 = normalize(Rg * 0.85 + Ug * 0.15 - V * 0.65);
+    vec3 R0 = vec3(1.00, 0.98, 0.95) * 2.1;
+    vec3 R1 = vec3(0.82, 0.90, 1.00) * 1.0;
+    vec3 R2 = vec3(0.90, 0.95, 1.00) * 0.95;
+    vec3 R3 = vec3(1.00, 0.95, 0.90) * 0.60;
+    vec3 R4 = vec3(0.85, 0.92, 1.00) * 0.60;
     vec3 dDiff = vec3(0.0);
     vec3 dSpec = vec3(0.0);
-    directLight(Nb, V, L0, R0, albedo, metal, rough, F0, dDiff, dSpec);
-    directLight(Nb, V, L1, R1, albedo, metal, rough, F0, dDiff, dSpec);
-    directLight(Nb, V, L2, R2, albedo, metal, rough, F0, dDiff, dSpec);
+    directLight(Nb, V, L0, R0, 0.35, albedo, metal, rough, F0, dDiff, dSpec);
+    directLight(Nb, V, L1, R1, 0.45, albedo, metal, rough, F0, dDiff, dSpec);
+    directLight(Nb, V, L2, R2, 0.45, albedo, metal, rough, F0, dDiff, dSpec);
+    directLight(Nb, V, L3, R3, 0.45, albedo, metal, rough, F0, dDiff, dSpec);
+    directLight(Nb, V, L4, R4, 0.40, albedo, metal, rough, F0, dDiff, dSpec);
     diff += dDiff * ao;
     spec += dSpec * specOcc;
 
     // Clearcoat
     if (shell && uClearcoat > 0.001) {
         vec3 Rc = reflect(-V, N);
-        float Fc = 0.04 + 0.96 * pow(1.0 - NoVg, 5.0);
-        vec3 cc = studioEnv(Rc, 0.04) * Fc * uClearcoat;
-        float cd = coatDirect(N, V, L0) * 2.2 + coatDirect(N, V, L1) * 1.6 + coatDirect(N, V, L2) * 1.3;
+        float Fc = 0.04 + 0.96 * pow(clamp(1.0 - NoVg, 0.0, 1.0), 5.0);
+        vec3 cc = studioEnv(toStudio(Rc, Rh, Fh), 0.04) * Fc * uClearcoat;
+        float cd = coatDirect(N, V, L0) * 2.1 + coatDirect(N, V, L1) * 1.0
+                 + coatDirect(N, V, L2) * 0.95 + coatDirect(N, V, L4) * 0.6;
         float att = 1.0 - Fc * uClearcoat;
         diff *= att;
         spec = spec * att + cc + vec3(cd) * uClearcoat * 0.35;
@@ -440,12 +495,15 @@ void main() {
     vec3 outRgb;
     float outA = 1.0;
     if (uIsGlass == 1 && shell) {
-        float fres = pow(1.0 - NoVg, 4.0);
+        float fres = pow(clamp(1.0 - NoVg, 0.0, 1.0), 4.0);
         outA = isFace ? mix(uGlassAlpha, 1.0, fres * 0.6) : clamp(uGlassAlpha + 0.28, 0.0, 1.0);
         vec3 rim = mix(vec3(0.55, 0.75, 1.00), albedo * 2.0 + 0.4, 0.35) * fres * uRimBoost * 0.9;
         outRgb = toDisplay(diff) * outA + toDisplay(spec + rim);
     } else {
         outRgb = toDisplay(diff + spec);
+        // floor luminance tipis: warna stiker/bodi tidak pernah jatuh hitam pekat
+        vec3 floorC = pow(max(albedo, vec3(0.0)), vec3(1.0 / 2.2)) * 0.16 * (1.0 - 0.5 * metal);
+        outRgb = max(outRgb, floorC * ao);
     }
 
     if (uMode == 3) {

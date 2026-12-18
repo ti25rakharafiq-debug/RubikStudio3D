@@ -110,7 +110,6 @@ private fun polyhedronFromPlanes(planes: List<HalfSpace>): Pair<Array<FloatArray
         val n1 = planes[i].n; val d1 = planes[i].d
         for (j in i + 1 until m) {
             val n2 = planes[j].n; val d2 = planes[j].d
-            val c23 = vCross(n2, floatArrayOf(0f, 0f, 0f))
             for (k in j + 1 until m) {
                 val n3 = planes[k].n; val d3 = planes[k].d
                 val n2xn3 = vCross(n2, n3)
@@ -205,16 +204,8 @@ private class Acc {
         if (cx * sx + cy * sy + cz * sz < 0f) push(a, c, b) else push(a, b, c)
     }
 
-    /** Geser vertex menjauhi pusat: ukuran berubah, lebar bevel & bibir stiker tetap. */
-    fun stretch(d: FloatArray) {
-        for (k in 0 until vc) for (a in 0 until 3) {
-            val i = k * S + a
-            if (vd[i] > 0.01f) vd[i] += d[a] else if (vd[i] < -0.01f) vd[i] -= d[a]
-        }
-    }
-
     /** Memproyeksikan keping kubus (hx, hy, hz) ke permukaan bola sejati radius R. */
-    fun spherifyCubie(cx: Float, cy: Float, cz: Float, outerR: Float, innerR: Float) {
+    fun spherifyCubie(cx: Float, cy: Float, cz: Float, outerR: Float) {
         for (k in 0 until vc) {
             val o = k * S
             val wx = cx + vd[o]
@@ -296,17 +287,26 @@ object BevelMeshBuilder {
         when {
             meshKey == "CUBE_BEVEL" -> { buildCubeBevel(acc, 0.11f); snap = true }
             meshKey.startsWith("BOX_BEVEL_") -> {
-                buildCubeBevel(acc, 0.068f)
                 snap = true
-                val s = meshKey.removePrefix("BOX_BEVEL_").split("_").map { it.toInt() / 100f }
-                acc.stretch(FloatArray(3) { (s[it] - 1f) / 2f })
+                val dims = meshKey.removePrefix("BOX_BEVEL_").split("_").mapNotNull { it.toIntOrNull() }
+                if (dims.size == 3) {
+                    buildBoxBevel(
+                        acc,
+                        max(dims[0] / 200f, MIN_BOX_HALF),
+                        max(dims[1] / 200f, MIN_BOX_HALF),
+                        max(dims[2] / 200f, MIN_BOX_HALF),
+                        0.068f
+                    )
+                } else {
+                    buildCubeBevel(acc, 0.068f)
+                }
             }
             meshKey == "SPHERE_PATCH" -> { buildSpherePatch(acc); snap = false }
             meshKey.startsWith("SPHERE_PATCH_") -> {
                 buildCubeBevel(acc, 0.085f)
                 snap = false
                 val idx = meshKey.removePrefix("SPHERE_PATCH_").split("_").map { it.toInt() }
-                acc.spherifyCubie(idx[0] - 1f, idx[1] - 1f, idx[2] - 1f, 1.54f, 0.75f)
+                acc.spherifyCubie(idx[0] - 1f, idx[1] - 1f, idx[2] - 1f, 1.54f)
             }
             meshKey == "WINDMILL_CORNER" -> buildWindmillCorner(acc)
             meshKey == "WINDMILL_EDGE" -> buildWindmillEdge(acc)
@@ -332,10 +332,26 @@ object BevelMeshBuilder {
     // ------------------------------------------------------------------
     // Kubus berbevel: bodi rounded-box + 6 panel stiker timbul
     // ------------------------------------------------------------------
+    private const val MIN_BOX_HALF = 0.025f
+
     private fun buildCubeBevel(acc: Acc, bevelRadius: Float) {
         for (f in 0 until 6) {
             roundedFace(acc, f, 0.5f, bevelRadius, 4, 1, 0f, -1f)
             stickerPlate(acc, f, 0.5f, 0.375f, 0.072f, 0.018f, 0.016f, 5)
+        }
+    }
+
+    /**
+     * Balok berbevel dengan setengah-ukuran (hx, hy, hz) sebenarnya. Radius bevel, ukuran panel stiker,
+     * radius sudut & bibir stiker semuanya dihitung proporsional terhadap ketebalan tiap sumbu,
+     * sehingga sudut panel selalu positif (tidak terlipat/inverted) walau lapisan sangat tipis.
+     */
+    private fun buildBoxBevel(acc: Acc, hx: Float, hy: Float, hz: Float, bevelRadius: Float) {
+        val half = floatArrayOf(hx, hy, hz)
+        val r = min(bevelRadius, 0.45f * min(hx, min(hy, hz)))
+        for (f in 0 until 6) {
+            roundedFaceBox(acc, f, half, r, 4, 1, 0f, -1f)
+            stickerPlateBox(acc, f, half, r, 0.75f, 0.072f, 0.018f, 0.016f, 5)
         }
     }
 
@@ -354,27 +370,50 @@ object BevelMeshBuilder {
         return out.toFloatArray()
     }
 
+    /** Setengah-ukuran sisi: [hn, hu, hv] = sepanjang normal, sumbu U, sumbu V. */
+    private fun faceExtent(f: Int, half: FloatArray): FloatArray {
+        val n = FACE_N[f]; val u = FACE_U[f]; val v = FACE_V[f]
+        return floatArrayOf(
+            abs(n[0]) * half[0] + abs(n[1]) * half[1] + abs(n[2]) * half[2],
+            abs(u[0]) * half[0] + abs(u[1]) * half[1] + abs(u[2]) * half[2],
+            abs(v[0]) * half[0] + abs(v[1]) * half[1] + abs(v[2]) * half[2]
+        )
+    }
+
     private fun roundedFace(
         acc: Acc, f: Int, h: Float, r: Float, seg: Int, flatDiv: Int,
         dome: Float, centerSlot: Float
+    ) = roundedFaceBox(acc, f, floatArrayOf(h, h, h), r, seg, flatDiv, dome, centerSlot)
+
+    private fun roundedFaceBox(
+        acc: Acc, f: Int, half: FloatArray, r: Float, seg: Int, flatDiv: Int,
+        dome: Float, centerSlot: Float
     ) {
         val n = FACE_N[f]; val u = FACE_U[f]; val v = FACE_V[f]
-        val inner = h - r
-        val lines = gridLines(h, r, seg, flatDiv)
-        val cnt = lines.size
+        val ext = faceExtent(f, half)
+        val hn = ext[0]; val hu = ext[1]; val hv = ext[2]
+        val inX = max(half[0] - r, 1e-4f)
+        val inY = max(half[1] - r, 1e-4f)
+        val inZ = max(half[2] - r, 1e-4f)
+        val innerU = max(hu - r, 1e-4f)
+        val innerV = max(hv - r, 1e-4f)
+        val linesU = gridLines(hu, r, seg, flatDiv)
+        val linesV = gridLines(hv, r, seg, flatDiv)
+        val cu = linesU.size
+        val cv = linesV.size
         val passes = if (centerSlot < 0f) 1 else 2
         for (pass in 0 until passes) {
             val slot = if (pass == 0) -1f else centerSlot
             val base = acc.vertexCount
-            for (j in 0 until cnt) {
-                for (i in 0 until cnt) {
-                    val a = lines[i]; val b = lines[j]
-                    val px = n[0] * h + u[0] * a + v[0] * b
-                    val py = n[1] * h + u[1] * a + v[1] * b
-                    val pz = n[2] * h + u[2] * a + v[2] * b
-                    val ix = px.coerceIn(-inner, inner)
-                    val iy = py.coerceIn(-inner, inner)
-                    val iz = pz.coerceIn(-inner, inner)
+            for (j in 0 until cv) {
+                for (i in 0 until cu) {
+                    val a = linesU[i]; val b = linesV[j]
+                    val px = n[0] * hn + u[0] * a + v[0] * b
+                    val py = n[1] * hn + u[1] * a + v[1] * b
+                    val pz = n[2] * hn + u[2] * a + v[2] * b
+                    val ix = px.coerceIn(-inX, inX)
+                    val iy = py.coerceIn(-inY, inY)
+                    val iz = pz.coerceIn(-inZ, inZ)
                     var dx = px - ix; var dy = py - iy; var dz = pz - iz
                     val dl = max(sqrt(dx * dx + dy * dy + dz * dz), 1e-6f)
                     dx /= dl; dy /= dl; dz /= dl
@@ -383,14 +422,14 @@ object BevelMeshBuilder {
                     var posz = iz + dz * r
                     var fnx = dx; var fny = dy; var fnz = dz
                     if (dome > 0f) {
-                        val uu = a.coerceIn(-inner, inner) / inner
-                        val vv = b.coerceIn(-inner, inner) / inner
+                        val uu = a.coerceIn(-innerU, innerU) / innerU
+                        val vv = b.coerceIn(-innerV, innerV) / innerV
                         val bulge = dome * (1f - uu * uu) * (1f - vv * vv)
                         posx += dx * bulge; posy += dy * bulge; posz += dz * bulge
-                        val inFlat = abs(a) <= inner + 1e-5f && abs(b) <= inner + 1e-5f
+                        val inFlat = abs(a) <= innerU + 1e-5f && abs(b) <= innerV + 1e-5f
                         if (inFlat) {
-                            val dBu = -2f * dome * uu / inner * (1f - vv * vv)
-                            val dBv = -2f * dome * vv / inner * (1f - uu * uu)
+                            val dBu = -2f * dome * uu / innerU * (1f - vv * vv)
+                            val dBv = -2f * dome * vv / innerV * (1f - uu * uu)
                             val tx = dx - u[0] * dBu - v[0] * dBv
                             val ty = dy - u[1] * dBu - v[1] * dBv
                             val tz = dz - u[2] * dBu - v[2] * dBv
@@ -398,39 +437,55 @@ object BevelMeshBuilder {
                             fnx = tx / tl; fny = ty / tl; fnz = tz / tl
                         }
                     }
-                    val eu = max(abs(a) - inner, 0f) / r
-                    val ev = max(abs(b) - inner, 0f) / r
+                    val eu = max(abs(a) - innerU, 0f) / r
+                    val ev = max(abs(b) - innerV, 0f) / r
                     val e = min(max(eu, ev), 1f)
                     val ao = 1f - 0.62f * e.pow(1.6f)
-                    acc.vert(posx, posy, posz, fnx, fny, fnz, a / (2f * h) + 0.5f, b / (2f * h) + 0.5f, slot, ao)
+                    acc.vert(posx, posy, posz, fnx, fny, fnz, a / (2f * hu) + 0.5f, b / (2f * hv) + 0.5f, slot, ao)
                 }
             }
-            for (j in 0 until cnt - 1) {
-                for (i in 0 until cnt - 1) {
+            for (j in 0 until cv - 1) {
+                for (i in 0 until cu - 1) {
                     val central = i >= seg && i < seg + flatDiv && j >= seg && j < seg + flatDiv
                     val draw = if (passes == 1) true else if (pass == 0) !central else central
                     if (!draw) continue
-                    val a = base + j * cnt + i
-                    acc.quad(a, a + 1, a + 1 + cnt, a + cnt)
+                    val q = base + j * cu + i
+                    acc.quad(q, q + 1, q + 1 + cu, q + cu)
                 }
             }
         }
     }
 
-    /** Panel stiker/kaca timbul tipis berpinggir miring, sudut membulat. */
     private fun stickerPlate(
         acc: Acc, f: Int, h: Float, s: Float, cr: Float,
         lift: Float, bevel: Float, cornerSeg: Int
+    ) = stickerPlateBox(acc, f, floatArrayOf(h, h, h), 0f, s / h, cr, lift, bevel, cornerSeg)
+
+    /**
+     * Panel stiker/kaca timbul tipis berpinggir miring, sudut membulat. Ukuran panel = sFrac x setengah-sisi
+     * (dibatasi agar tetap di area datar bodi), radius sudut & bevel dibatasi proporsional terhadap panel,
+     * sehingga semua titik sudut berada pada sisi tandanya sendiri (tidak ada lipatan) pada layer tertipis.
+     */
+    private fun stickerPlateBox(
+        acc: Acc, f: Int, half: FloatArray, bodyR: Float, sFrac: Float, crMax: Float,
+        liftMax: Float, bevelMax: Float, cornerSeg: Int
     ) {
         val n = FACE_N[f]; val u = FACE_U[f]; val v = FACE_V[f]
+        val ext = faceExtent(f, half)
+        val hn = ext[0]; val hu = ext[1]; val hv = ext[2]
+        val sa = max(min(hu * sFrac, 0.97f * (hu - bodyR)), 0.004f)
+        val sb = max(min(hv * sFrac, 0.97f * (hv - bodyR)), 0.004f)
+        val cr = min(crMax, 0.45f * min(sa, sb))
+        val lift = liftMax
+        val bevel = min(bevelMax, 0.5f * cr)
         val signs = arrayOf(
             floatArrayOf(1f, 1f), floatArrayOf(-1f, 1f),
             floatArrayOf(-1f, -1f), floatArrayOf(1f, -1f)
         )
         val pts = ArrayList<FloatArray>()
         for (c in 0 until 4) {
-            val ccx = signs[c][0] * (s - cr)
-            val ccy = signs[c][1] * (s - cr)
+            val ccx = signs[c][0] * (sa - cr)
+            val ccy = signs[c][1] * (sb - cr)
             for (k in 0..cornerSeg) {
                 val ang = (c * 90f + 90f * k / cornerSeg) * PIF / 180f
                 pts.add(floatArrayOf(ccx, ccy, cos(ang), sin(ang)))
@@ -442,8 +497,8 @@ object BevelMeshBuilder {
             n[1] * z + u[1] * x + v[1] * y,
             n[2] * z + u[2] * x + v[2] * y
         )
-        val zTop = h + lift
-        val zBot = h - 0.003f
+        val zTop = hn + lift
+        val zBot = hn - 0.003f
         val c0 = place(0f, 0f, zTop)
         val centerIdx = acc.vert(c0[0], c0[1], c0[2], n[0], n[1], n[2], 0.5f, 0.5f, f.toFloat(), 1f)
         val top = IntArray(m)
@@ -454,17 +509,17 @@ object BevelMeshBuilder {
             val tx = p[0] + (cr - bevel) * p[2]
             val ty = p[1] + (cr - bevel) * p[3]
             val tp = place(tx, ty, zTop)
-            top[i] = acc.vert(tp[0], tp[1], tp[2], n[0], n[1], n[2], tx / (2f * s) + 0.5f, ty / (2f * s) + 0.5f, f.toFloat(), 1f)
+            top[i] = acc.vert(tp[0], tp[1], tp[2], n[0], n[1], n[2], tx / (2f * sa) + 0.5f, ty / (2f * sb) + 0.5f, f.toFloat(), 1f)
             val sk = vNorm(floatArrayOf(
                 u[0] * p[2] * lift + v[0] * p[3] * lift + n[0] * bevel,
                 u[1] * p[2] * lift + v[1] * p[3] * lift + n[1] * bevel,
                 u[2] * p[2] * lift + v[2] * p[3] * lift + n[2] * bevel
             ))
-            skTop[i] = acc.vert(tp[0], tp[1], tp[2], sk[0], sk[1], sk[2], tx / (2f * s) + 0.5f, ty / (2f * s) + 0.5f, f.toFloat(), 0.95f)
+            skTop[i] = acc.vert(tp[0], tp[1], tp[2], sk[0], sk[1], sk[2], tx / (2f * sa) + 0.5f, ty / (2f * sb) + 0.5f, f.toFloat(), 0.95f)
             val bx = p[0] + cr * p[2]
             val by = p[1] + cr * p[3]
             val bp = place(bx, by, zBot)
-            skBot[i] = acc.vert(bp[0], bp[1], bp[2], sk[0], sk[1], sk[2], bx / (2f * s) + 0.5f, by / (2f * s) + 0.5f, f.toFloat(), 0.8f)
+            skBot[i] = acc.vert(bp[0], bp[1], bp[2], sk[0], sk[1], sk[2], bx / (2f * sa) + 0.5f, by / (2f * sb) + 0.5f, f.toFloat(), 0.8f)
         }
         for (i in 0 until m) {
             val j = (i + 1) % m
@@ -766,35 +821,40 @@ object BevelMeshBuilder {
 
     // ------------------------------------------------------------------
     // Mastermorphix: Corner (kind 0), Edge (kind 1), Center (kind 2) - Cembung
+    // 4 bidang potong u_i . p = 0 (sama dengan MoveDef cut 0.0 di PolyhedralPuzzleEngine) membagi tetrahedron
+    // menjadi 14 sel komplementer tanpa tumpang tindih: 4 corner (+,-,-,-), 6 edge (+,+,-,-), 4 center (-,+,+,+).
+    // Tiap keping mundur MORPH_CUT_GAP dari bidang potong sehingga ada celah chamfer kecil (nol overlap/z-fight).
     // ------------------------------------------------------------------
+    private const val MORPH_CUT_GAP = 0.006f
+
     private fun buildMorphixPiece(acc: Acc, kind: Int) {
         val u = tetraAxes()
         val faceN = Array(4) { vMul(u[it], -1f) }
         val planes = ArrayList<HalfSpace>()
         for (i in 0 until 4) planes.add(HalfSpace(faceN[i], 1f / 3f))
+        val g = MORPH_CUT_GAP
 
         when (kind) {
             0 -> {
-                // Corner 0: dot(p, u_0) >= 0, dot(p, u_j) <= 0.36
-                planes.add(HalfSpace(vMul(u[0], -1f), 0f))
-                for (j in 1..3) planes.add(HalfSpace(u[j], 0.36f))
+                // Corner 0: u_0 >= 0 dan u_j <= 0 (j = 1..3); u_0 >= 3g sudah tersirat karena sum(u_i) = 0
+                for (j in 1..3) planes.add(HalfSpace(u[j], -g))
                 val homePos = vMul(u[0], 0.75f)
                 val stickers = listOf(faceN[1], faceN[2], faceN[3])
                 buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.032f, 0.055f, 3)
             }
             1 -> {
-                // Edge (0, 1): dot(p, u_0) >= 0, dot(p, u_1) >= 0, dot(p, u_2) <= 0, dot(p, u_3) <= 0
-                planes.add(HalfSpace(vMul(u[0], -1f), 0f))
-                planes.add(HalfSpace(vMul(u[1], -1f), 0f))
-                planes.add(HalfSpace(u[2], 0f))
-                planes.add(HalfSpace(u[3], 0f))
+                // Edge (0, 1): u_0 >= 0, u_1 >= 0, u_2 <= 0, u_3 <= 0
+                planes.add(HalfSpace(vMul(u[0], -1f), -g))
+                planes.add(HalfSpace(vMul(u[1], -1f), -g))
+                planes.add(HalfSpace(u[2], -g))
+                planes.add(HalfSpace(u[3], -g))
                 val homePos = vMul(vAdd(u[0], u[1]), 0.5f)
                 val stickers = listOf(faceN[2], faceN[3])
                 buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.030f, 0.055f, 3)
             }
             else -> {
-                // Face Center pada sisi 0 (normal -u_0): dot(p, u_j) <= 0 untuk j = 1, 2, 3
-                for (j in 1..3) planes.add(HalfSpace(u[j], 0f))
+                // Face Center pada sisi 0 (normal -u_0): u_0 <= 0 dan u_j >= 0 (j = 1..3)
+                for (j in 1..3) planes.add(HalfSpace(vMul(u[j], -1f), -g))
                 val homePos = vMul(faceN[0], 1f / 3f)
                 val stickers = listOf(faceN[0])
                 buildPolyPieceFromWorldPlanes(acc, planes, homePos, stickers, 0.030f, 0.065f, 3)
